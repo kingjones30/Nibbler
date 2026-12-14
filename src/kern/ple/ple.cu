@@ -36,11 +36,19 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     const Row r = a.rows[j];
     const int h = tid >> 3, part = tid & 7;
     // Spec 06 4.1: c2 = EOS when p1 is EOS; products below 2^63, XOR, remainder by the head's prime.
-    const uint64_t x0 = (uint32_t)r.id, c1 = (uint32_t)r.prev1, c2 = r.prev1 == kEos ? (uint64_t)kEos : (uint32_t)r.prev2;
-    uint64_t mixed = (x0 * a.c.m[0]) ^ (c1 * a.c.m[1]);
-    if (h >= 8) mixed ^= c2 * a.c.m[2];
-    const uint64_t g = mixed % a.c.P[h] + a.c.O[h];
-    const uint4 v = *reinterpret_cast<const uint4*>(a.table + g * kRowBytes + 16 * part);
+    // --ngram-ssd (a.staged): the host already hashed and assembled the rows; the address needs no hash.
+    uint64_t g = 0;
+    const uint8_t* src;
+    if (a.staged) {
+        src = a.staged + (size_t)j * 2048 + 128 * h;
+    } else {
+        const uint64_t x0 = (uint32_t)r.id, c1 = (uint32_t)r.prev1, c2 = r.prev1 == kEos ? (uint64_t)kEos : (uint32_t)r.prev2;
+        uint64_t mixed = (x0 * a.c.m[0]) ^ (c1 * a.c.m[1]);
+        if (h >= 8) mixed ^= c2 * a.c.m[2];
+        g = mixed % a.c.P[h] + a.c.O[h];
+        src = a.table + g * kRowBytes;
+    }
+    const uint4 v = *reinterpret_cast<const uint4*>(src + 16 * part);
     const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
     uint32_t o[8];
 #pragma unroll

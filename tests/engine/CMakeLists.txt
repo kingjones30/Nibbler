@@ -16,3 +16,9 @@ target_link_libraries(engine_media_tests PRIVATE fp4_engine CUDA::cudart)
 add_executable(engine_vision_probe vision_probe.cpp)
 target_link_libraries(engine_vision_probe PRIVATE fp4_engine fp4_json CUDA::cudart)
 target_compile_definitions(engine_vision_probe PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# engine_ngram_ssd_tests: --ngram-ssd (docs/design/ngram-ssd.md). `cpu`: the staged rows equal the file's rows (no GPU);
+# `gpu --ssd 0|1 --out F` then `compare A B`: the table pinned and on the SSD give the same logits bits and tokens.
+add_executable(engine_ngram_ssd_tests ngram_ssd_tests.cpp)
+target_link_libraries(engine_ngram_ssd_tests PRIVATE fp4_engine fp4_text CUDA::cudart)
+target_compile_definitions(engine_ngram_ssd_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")

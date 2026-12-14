@@ -44,7 +44,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     // 2. Mapped regions. cudaHostAlloc holds the CUDA context while it pins (0.6-2 s for the 19 GiB n-gram
     // table), so a helper thread would not overlap it with the read loop's kernel launches: done here, first.
     for (Region& r : p.regions) {
-        if (r.where != Where::mapped) continue;
+        if (r.where != Where::mapped || r.bytes == 0) continue;   // 0: the n-gram table under --ngram-ssd
         auto span = arena.mapped(r.bytes, r.tag);
         if (!span) return std::unexpected(span.error());
         r.ptr = span->dev;

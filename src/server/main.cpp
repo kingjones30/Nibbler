@@ -54,6 +54,9 @@ void usage() {
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
         "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
+        "  --ngram-ssd            keep the 19 GiB n-gram table on the SSD instead of pinned RAM (same results)\n"
+        "  --ngram-cache-mib N    its page cache in MiB (1024)\n"
+        "  --ngram-warm FILE      load the pages this list names into that cache at start (tools/ngram/hot_pages.py)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler 0.1\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -81,6 +84,9 @@ int main(int argc, char** argv) {
     fp4::model::ModelFlags mf;
     bool fake = false;
     double kv_gib = 0;   // --kv-gib: 0 = auto
+    bool ngram_ssd = false;
+    int ngram_cache_mib = 1024;
+    std::string ngram_warm;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -97,6 +103,9 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--kv-gib" && has) kv_gib = std::atof(next().c_str());
+        else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
+        else if (a == "--ngram-warm" && has) ngram_warm = next();
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -188,6 +197,9 @@ int main(int argc, char** argv) {
         es.max_context = fo.n_ctx;
         es.slots = fo.slots;
         es.kv_gib = kv_gib;
+        es.ngram_ssd = ngram_ssd;
+        es.ngram_cache_mib = ngram_cache_mib;
+        es.ngram_warm = ngram_warm;
         auto e = fp4::Engine::open(es);
         if (!e) {
             std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());

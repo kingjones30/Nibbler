@@ -31,6 +31,7 @@ struct LoadOptions {
     uint32_t slots = 24;                 // pinned read buffers (96 MiB)
     uint32_t in_flight = 16;             // reads in flight (S15: 16 x 4 MiB); the other buffers wait for conversion
     uint32_t block_bytes = 4u << 20;     // read size
+    bool skip_ngram = false;             // --ngram-ssd: the n-gram table stays on the SSD (plan skips its region)
 };
 
 enum class Where : uint8_t { device, mapped, skip };

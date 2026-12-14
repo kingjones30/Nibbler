@@ -170,6 +170,10 @@ struct StatusSnapshot {
     int32_t total_slots = 0;        // rows of `slots` that are in use
     int32_t queued = 0;             // submitted requests waiting for a slot
     std::array<SlotStatus, kMaxSlots> slots{};
+    // --ngram-ssd (all 0 without it): 4 KiB table pages requested, served from the page cache, read from the SSD,
+    // and the host microseconds spent staging rows, since start
+    bool ngram_ssd = false;
+    uint64_t ngram_pages = 0, ngram_hits = 0, ngram_reads = 0, ngram_us = 0;
 };
 
 struct Settings {
@@ -179,6 +183,9 @@ struct Settings {
     int32_t max_context = 524288;
     int32_t slots = 8;
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
+    bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
+    int32_t ngram_cache_mib = 1024; // its page cache
+    std::string ngram_warm;         // its hot-page list (empty: starts cold)
 };
 
 class Engine {

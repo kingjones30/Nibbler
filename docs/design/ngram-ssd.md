@@ -1,7 +1,7 @@
 # PLE n-gram table on the SSD: measurements and design
 
 Step 1 of the n-gram-SSD project: analysis and design only. No engine code
-changes here. Numbers below are measured on this machine (Jones 2) with
+changes here. Numbers below are measured on the 128 GB N1X dev PC with
 `tools/ngram/row_stats.py` (numpy only, checkpoint headers only, 54 s wall).
 
 ## 1. Measured: what the table costs per token
@@ -185,3 +185,44 @@ QD16–32 (this box's real numbers are not measured here).
 - Tests: extend `kern_ple_tests` with staged-vs-mapped bit equality;
   `tools/ngram/row_stats.py` (this step) stays as the regression oracle
   for the host hash and the hot-set numbers.
+
+## 4. As built (`--ngram-ssd`), and measured
+
+Off by default; without the switch the table is pinned exactly as before (the loader, plan and kernels take the old
+paths). With it:
+
+- `src/load/plan.cpp`: the shards are still checked, but not placed; `loader.cpp` skips the empty region. The RAM
+  check no longer counts the 19.1 GiB and counts the page cache instead.
+- `src/engine/ngram_ssd.{h,cpp}`: the host hash (spec 06 4.1, the device hash's twin), a 4 KiB page cache with clock
+  replacement (a batch never evicts its own pages), and reads by a pool of 32 threads with their own unbuffered
+  handles. Measured here: one thread issuing overlapped reads costs ~30-40 us of CPU per 4 KiB read (~25K reads/s),
+  so the reads have to be spread over threads (~230-270K reads/s).
+- `src/engine/core.cpp`: `fill()` (every window) and `job_fill_chunk()` (every prompt chunk) stage their rows into a
+  mapped buffer of their own right before the launch; `ple::Gather::staged` makes the gather read those instead of
+  hashing into the table. Same bytes, so the same results.
+- Warm start: `--ngram-warm FILE` loads a hot-page list (`tools/ngram/hot_pages.py`, the top 196,608 pages of the
+  real-text corpus, 768 MiB) at start: 0.70 s.
+- Counters in `/metrics` (`engine.ngram_ssd`): pages, hits, ssd_reads, stage_us.
+
+Tests (`tests/engine/ngram_ssd_tests.cpp`):
+- `cpu`: 6,000 real tokens, every staged row byte-identical to the file, cold / warm / with a 64 MiB cache that evicts
+  all the time: PASS.
+- `gpu --ssd 0|1` + `compare`: a 2,999-token prompt through the prompt chunks, then 64 greedy steps with exact
+  logits: the prompt's last logits and all 64 steps' logits are bit-identical, the same 64 tokens: PASS.
+
+Server, `--ctx 32768 --slots 2 --kv-gib 4 --no-vision`, Qwen4 + DFlash 2, 1 GiB cache:
+
+| | pinned | `--ngram-ssd --ngram-warm` |
+|---|---|---|
+| Windows RAM taken at start | 21.98 GB | 5.83 GB |
+| process working set | 23.81 GB | 5.77 GB |
+| GPU memory | 29.36 GB | 29.36 GB |
+| start | 19.0 s | 12.9 s |
+| read ~14K tokens of new C++ (3 runs) | 4,943 / 5,302 / 5,231 tok/s | 4,350 / 4,386 / 3,942 tok/s |
+| write 400 tokens of prose (3 runs) | 183.6 / 160.6 / 137.9 tok/s | 157.0 / 142.8 / 124.5 tok/s |
+
+So ~16 GB less Windows RAM for about 15-18% slower prompt reads and roughly 10% slower writing. Decode rounds miss
+most: drafted rows of new text find only ~32% of their pages in the cache (prompt reads ~69% with the warm list),
+and a round's ~190 reads take ~1-5 ms against a ~20 ms round. Left for later: issue a round's reads while the GPU
+runs layer 0 (the gather would wait on a mapped flag), and prefetch the next prompt chunk's pages during the
+current chunk.

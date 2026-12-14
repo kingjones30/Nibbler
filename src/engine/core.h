@@ -163,6 +163,12 @@ struct CoreOptions {
     int prompt_k8_min = -1;         // with prompt_k8: a read of fewer tokens than this runs its chunks NVFP4 (the
                                     // windows' bits, as without prompt_k8); K8 pays only on long reads. -1:
                                     // NIBBLER_PROMPT_K8_MIN, else kPromptK8MinDefault; 0: K8 for every read
+    // The PLE n-gram table on the SSD (docs/design/ngram-ssd.md): the 19 GiB table is not loaded into pinned RAM;
+    // each window's and chunk's rows are read from the checkpoint files through a page cache and staged for the
+    // gather. The same bytes reach the GPU, so the results are bit-identical. Off: the table is pinned as before.
+    bool ngram_ssd = false;
+    int ngram_cache_mib = 1024;     // the page cache, 64..65536 MiB (plain host memory, not pinned)
+    std::string ngram_warm;         // a hot-page list (tools/ngram/hot_pages.py) loaded into the cache at start
 };
 
 // A conversation's non-positional state saved from a slot (design A17): GDN states + conv history, QSA TAIL, the
@@ -332,6 +338,9 @@ public:
     unsigned stage2() const;    // the stage-2 groups in effect (kStage*; unsupported requests are dropped)
     bool prompt_k8() const;     // CoreOptions::prompt_k8 in effect: prompt chunks run K8 where windows run NVFP4
     int prompt_k8_min() const;  // with prompt_k8: reads shorter than this run NVFP4 chunks (0: none)
+    // --ngram-ssd: true when the table stays on the SSD, and the page-cache counters since open (0 without it).
+    bool ngram_on() const;
+    void ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const;
     // dense_w4 calibration (debug; only with NIBBLER_W4_HESS=<dir> at open, else false): writes the input Hessians
     // the prompt chunks accumulated, <dir>/L<ll>_<what>.f32 ([K][K] f32, the 128 x 128 tiles on and above the
     // diagonal; the lower ones 0) and <dir>/hess.json (layer, what, K, rows per matrix).

@@ -32,6 +32,7 @@
 #include "src/kern/head/head.h"
 #include "src/kern/head/head2.h"
 #include "src/kern/moe/moe.h"
+#include "src/engine/ngram_ssd.h"
 #include "src/kern/ple/ple.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/prod.h"
@@ -346,6 +347,13 @@ struct Core::Impl {
     kern::MoeLayer moe[kLayers]{};
     kern::ProdMatrix ple_key, ple_value;
     ple::Gather ple_gather{};
+    // --ngram-ssd: the page cache and the staged rows the gathers read ([rows][16][128], mapped; windows and prompt
+    // chunks have their own, since a prompt read's parts interleave with decode rounds)
+    std::unique_ptr<NgramSsd> ngram;
+    uint8_t* stage_w = nullptr;            // host view, kRows rows
+    const uint8_t* stage_w_dev = nullptr;
+    uint8_t* stage_c = nullptr;            // host view, chunk_cap rows
+    const uint8_t* stage_c_dev = nullptr;
     ple::Mix ple_mix{};
     const void* lm_head = nullptr;
     const uint16_t* embed = nullptr;
@@ -596,6 +604,7 @@ Result<void> Core::Impl::init() {
     drafter = opt.drafter;
     if (drafter) lo.drafter_dir = std::filesystem::path(opt.drafter_dir);
     else lo.drafter_dir.clear();
+    lo.skip_ngram = opt.ngram_ssd;
     chunk_cap = 0;
     for (int b = 0; b < kChunkBucketCount; ++b)
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
@@ -879,7 +888,8 @@ Result<void> Core::Impl::check_ram(const load::LoadPlan& plan) {
     const double tables = static_cast<double>(plan.mapped_bytes());
     const double snaps = static_cast<double>(opt.snapshots) * static_cast<double>(snap_bytes);
     const double other = static_cast<double>(plan.options.slots) * plan.options.block_bytes +
-                         static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024;
+                         static_cast<double>(opt.slots) * opt.max_context * 4 + 64.0 * 1024 * 1024 +
+                         (opt.ngram_ssd ? opt.ngram_cache_mib * 1048576.0 : 0.0);   // the page cache (not pinned)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return {};   // no answer: the allocations themselves decide
@@ -1344,7 +1354,34 @@ Result<void> Core::Impl::describe_layers() {
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_offsets"), cs.O, 128));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
         const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
-        if (tbl.bytes != ple::kTableRows * ple::kRowBytes) return fail("n-gram table has {} bytes", tbl.bytes);
+        if (opt.ngram_ssd) {
+            auto ngo = NgramSsd::open(w->plan().main, w->plan().config, cs, opt.ngram_cache_mib);
+            if (!ngo) return std::unexpected(ngo.error());
+            ngram = std::move(*ngo);
+            if (!opt.ngram_warm.empty()) {
+                const auto tw = Clock::now();
+                auto warmed = ngram->warm(opt.ngram_warm);
+                if (!warmed) return std::unexpected(warmed.error());
+                if (opt.verbose)
+                    std::printf("n-gram page cache warmed: %d pages in %.2f s\n", *warmed,
+                                std::chrono::duration<double>(Clock::now() - tw).count());
+            }
+            auto sw = arena->mapped(static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (windows)");
+            if (!sw) return std::unexpected(sw.error());
+            stage_w = static_cast<uint8_t*>(sw->host), stage_w_dev = static_cast<const uint8_t*>(sw->dev);
+            std::memset(stage_w, 0, static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes);
+            if (chunk_cap > 0) {
+                auto sc = arena->mapped(static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (prompt)");
+                if (!sc) return std::unexpected(sc.error());
+                stage_c = static_cast<uint8_t*>(sc->host), stage_c_dev = static_cast<const uint8_t*>(sc->dev);
+                std::memset(stage_c, 0, static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes);
+            }
+            if (opt.verbose)
+                std::printf("n-gram table on the SSD: %d MiB page cache, %.1f GiB not pinned\n", opt.ngram_cache_mib,
+                            ple::kTableRows * ple::kRowBytes / kGiB);
+        } else if (tbl.bytes != ple::kTableRows * ple::kRowBytes) {
+            return fail("n-gram table has {} bytes", tbl.bytes);
+        }
         ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
         ple_gather.c = cs;
         ple_gather.rows = ctl_gpu->prow;
@@ -2275,7 +2312,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         }
         if (l == 0 && (fam & kPle)) {
             ple::Gather g = ple_gather;
-            g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e;
+            g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e, g.staged = stage_w_dev;
             FP4_CUDA(ple::gather_rows(g, rows, s));
             FP4_CUDA(kern::prod(ple_key, kern::XFmt::x16, ple_e, kH, ple_K, kW, rows, nlive, s));
             FP4_CUDA(kern::prod(ple_value, kern::XFmt::x16, ple_e, kH, ple_V, kH, rows, nlive, s));
@@ -2552,7 +2589,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
         if (l == 0) {
             ple::Gather g = ple_gather;
-            g.rows = cctl_gpu->prow, g.nrows = nlive, g.e = cple_e;
+            g.rows = cctl_gpu->prow, g.nrows = nlive, g.e = cple_e, g.staged = stage_c_dev;
             FP4_CUDA(ple::gather_rows(g, rows, s));
             FP4_CUDA(kern::prod_rows(ple_key, XFmt::x16, cple_e, kH, cple_K, kW, rows, nlive, s));
             FP4_CUDA(kern::prod_rows(ple_value, XFmt::x16, cple_e, kH, cple_V, kH, rows, nlive, s));
@@ -2787,6 +2824,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     if (nd && !drafter) return fail("a drafted window needs the drafter (CoreOptions::drafter)");
     if (nd > 1 && !have_multi) return fail("{} drafted slots in one window need CoreOptions::multi_draft", nd);
     if (nd > kDraftSlotsPerCall) return fail("{} drafted slots in one window: at most {}", nd, kDraftSlotsPerCall);
+    if (ngram) FP4_TRY(ngram->prepare(c.prow, c.nrows, stage_w));   // --ngram-ssd: the window's table rows, staged
     return n;
 }
 
@@ -3008,6 +3046,10 @@ Result<void> Core::Impl::job_fill_chunk(int cap) {
         for (int x = a; x < b; ++x) cc.ids[x - pos0] = kVocab + (x - pos0);
         FP4_CUDA(cudaMemcpyAsync(emb_x + static_cast<size_t>(a - pos0) * kH, job.rows[sk] + static_cast<size_t>(a - m.cell) * kH,
                                  static_cast<size_t>(b - a) * kH * 2, cudaMemcpyDeviceToDevice, stream.get()));
+    }
+    if (ngram) {   // --ngram-ssd: the chunk's table rows, staged before its first graph runs layer 0
+        if (!stage_c || c > chunk_cap) return fail("ngram-ssd: a {}-row chunk without its staging", c);
+        FP4_TRY(ngram->prepare(cc.prow, c, stage_c));
     }
     return {};
 }
@@ -3451,6 +3493,12 @@ static bool fail_out(const Error& e, std::string* error) {
 unsigned Core::stage2() const { return impl_->stage2g; }
 bool Core::prompt_k8() const { return impl_->prompt_k8; }
 int Core::prompt_k8_min() const { return impl_->prompt_k8 ? impl_->k8_min : 0; }
+bool Core::ngram_on() const { return impl_->ngram != nullptr; }
+void Core::ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const {
+    NgramSsdTotals t{};
+    if (impl_->ngram) impl_->ngram->totals(&t);
+    *requested = t.pages_requested, *hit = t.pages_hit, *reads = t.ssd_reads, *wait_us = t.wait_us;
+}
 
 bool Core::score(int slot, std::span<const int32_t> tokens, std::span<const int32_t> gather, ScoreRows* out,
                  std::string* error) {

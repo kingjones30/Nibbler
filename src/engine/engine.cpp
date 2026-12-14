@@ -229,6 +229,9 @@ private:
         o.slots = std::clamp(settings_.slots, 1, engine::kMaxWindowSlots);
         o.max_context = std::max(256, settings_.max_context / 256 * 256);
         o.kv_gib = settings_.kv_gib > 0 ? settings_.kv_gib : 0.0;   // 0: auto (core.cpp kKvAuto*)
+        o.ngram_ssd = settings_.ngram_ssd;
+        o.ngram_cache_mib = settings_.ngram_cache_mib;
+        o.ngram_warm = settings_.ngram_warm;
         // stage-2 groups: the gated set (core.h kStageServe) unless NIBBLER_STAGE2 / NIBBLER_STAGE choose
         o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(engine::kStageServe);
         o.snapshots = kDefaultSnapshots;
@@ -364,6 +367,10 @@ private:
         s.round = round_;
         s.n_ctx = n_ctx_;
         s.total_slots = batch_ ? batch_->slots() : 0;
+        if (core_ && core_->ngram_on()) {
+            s.ngram_ssd = true;
+            core_->ngram_totals(&s.ngram_pages, &s.ngram_hits, &s.ngram_reads, &s.ngram_us);
+        }
         {
             std::lock_guard lock(mu_);
             s.queued = static_cast<int32_t>(incoming_.size()) + (batch_ ? batch_->queued() : 0);
