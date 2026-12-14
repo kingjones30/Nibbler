@@ -33,7 +33,8 @@ bool eat_int(std::string_view& s, int& out) {
 }
 
 // "model.language_model.layers.L.mlp.experts.E.<proj>.<kind>" -> L, E, proj (0 gate, 1 up, 2 down), kind
-// (0 weight, 1 weight_scale, 2 weight_scale_2, 3 input_scale).
+// (0 weight, 1 weight_scale, 2 weight_scale_2, 3 input_scale). MiniCPM (compressed-tensors) uses the same names
+// with weight_packed for kind 0 and weight_global_scale for kind 2, and has no input_scale.
 bool parse_expert(std::string_view s, int& layer, int& expert, int& proj, int& kind) {
     if (!eat(s, "model.language_model.layers.") || !eat_int(s, layer) || !eat(s, ".mlp.experts.") || !eat_int(s, expert) ||
         !eat(s, "."))
@@ -42,10 +43,25 @@ bool parse_expert(std::string_view s, int& layer, int& expert, int& proj, int& k
     else if (eat(s, "up_proj.")) proj = 1;
     else if (eat(s, "down_proj.")) proj = 2;
     else return false;
-    if (s == "weight") kind = 0;
+    if (s == "weight" || s == "weight_packed") kind = 0;
     else if (s == "weight_scale") kind = 1;
-    else if (s == "weight_scale_2") kind = 2;
+    else if (s == "weight_scale_2" || s == "weight_global_scale") kind = 2;
     else if (s == "input_scale") kind = 3;
+    else return false;
+    return true;
+}
+
+// "model.language_model.layers.L.mlp.shared_expert.<proj>.<kind>" (MiniCPM only: its shared experts are NVFP4
+// with the same packed names; Qwen4's are BF16 and fall through to the dense branch below).
+bool parse_shared(std::string_view s, int& layer, int& proj, int& kind) {
+    if (!eat(s, "model.language_model.layers.") || !eat_int(s, layer) || !eat(s, ".mlp.shared_expert.") ) return false;
+    if (eat(s, "gate_proj.")) proj = 0;
+    else if (eat(s, "up_proj.")) proj = 1;
+    else if (eat(s, "down_proj.")) proj = 2;
+    else return false;
+    if (s == "weight_packed") kind = 0;
+    else if (s == "weight_scale") kind = 1;
+    else if (s == "weight_global_scale") kind = 2;
     else return false;
     return true;
 }
@@ -112,20 +128,31 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     const int64_t H = c.hidden, I = c.moe_intermediate, E = c.experts, L = c.layers;
     if (H % 256 || I % 256 || H <= 0 || I <= 0 || E <= 0 || L <= 0)
         return fail("config: hidden {} and moe_intermediate {} must be multiples of 256", H, I);
+    if (c.kind == model::Kind::minicpm && c.shared_intermediate != I)
+        return fail("config: MiniCPM shared_expert_intermediate_size {} != moe_intermediate_size {} (one layout)", c.shared_intermediate, I);
     const uint64_t code_bytes = static_cast<uint64_t>(3 * I * H / 2);     // gate + up + down codes of one expert
     const uint64_t scale_bytes = static_cast<uint64_t>(3 * I * H / 16);
+    const bool minicpm = c.kind == model::Kind::minicpm;
 
     const uint32_t dense = add_region(p, "weights: dense (BF16 as stored)", Where::device, 0);
     p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, L * E * code_bytes);
     p.expert_scales = add_region(p, "weights: expert scales (K3 order)", Where::device, L * E * scale_bytes);
     p.expert_scale2 = add_region(p, "weights: expert weight_scale_2", Where::device, L * E * 3 * 4);
-    p.expert_input_scale = add_region(p, "weights: expert input_scale", Where::device, L * E * 3 * 4);
+    p.expert_input_scale =
+        add_region(p, "weights: expert input_scale", Where::device, minicpm ? 0 : L * E * 3 * 4);
+    // MiniCPM's shared experts are NVFP4 like one routed expert per layer (Qwen4's are BF16, on the dense branch).
+    p.shared_codes = add_region(p, "weights: shared expert codes (fragment order)", Where::device, minicpm ? L * code_bytes : 0);
+    p.shared_scales =
+        add_region(p, "weights: shared expert scales (K3 order)", Where::device, minicpm ? L * scale_bytes : 0);
+    p.shared_scale2 = add_region(p, "weights: shared expert weight_global_scale", Where::device, minicpm ? L * 3 * 4 : 0);
     const uint32_t drafter = with_drafter ? add_region(p, "drafter: weights (BF16 as stored)", Where::device, 0) : 0;
     p.embedding_region = add_region(p, "host: embedding", Where::mapped, 0);
     p.ngram_region = add_region(p, "host: n-gram table", Where::mapped, 0);
 
     // ---- main tensors
     std::vector<uint8_t> filled(static_cast<size_t>(L * E * 12), 0);
+    std::vector<uint8_t> shared_filled(static_cast<size_t>(L * 9), 0);
+    const int64_t S = c.shared_intermediate > 0 ? c.shared_intermediate : I;   // shared expert width (MiniCPM: 512)
     int64_t shard_bytes = -1;
     int shards = 0;
     p.main_placed.resize(p.main.tensors().size());
@@ -151,6 +178,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
+            if (minicpm && kind == 3) return fail("unexpected input_scale for MiniCPM: {}", n);
             const int64_t R = proj == 2 ? H : I, K = proj == 2 ? I : H;   // rows (outputs), cols (inputs)
             const uint64_t e = static_cast<uint64_t>(layer * E + expert);
             const uint64_t mat = static_cast<uint64_t>(proj) * static_cast<uint64_t>(I * H);   // matrix's index in units of I*H values
@@ -162,11 +190,30 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
                 ok = is_shape(t, model::DType::f8_e4m3, {R, K / 16});
                 pl = {p.expert_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
             } else {
-                ok = t.dtype == model::DType::f32 && t.ndim == 0;
+                ok = t.dtype == model::DType::f32 && (t.ndim == 0 || (t.ndim == 1 && t.shape[0] == 1));
                 pl = {kind == 2 ? p.expert_scale2 : p.expert_input_scale, (e * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
             }
             if (!ok) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
             uint8_t& f = filled[(e * 3 + proj) * 4 + kind];
+            if (f++) return fail("{} appears twice", n);
+        } else if (minicpm && parse_shared(n, layer, proj, kind)) {
+            if (layer < 0 || layer >= L) return fail("shared expert tensor out of range: {}", n);
+            const int64_t R = proj == 2 ? H : S, K = proj == 2 ? S : H;   // rows (outputs), cols (inputs)
+            const uint64_t e = static_cast<uint64_t>(layer);
+            const uint64_t mat = static_cast<uint64_t>(proj) * static_cast<uint64_t>(S * H);   // matrix index in units of S*H values
+            bool ok = false;
+            if (kind == 0) {
+                ok = is_shape(t, model::DType::u8, {R, K / 2});
+                pl = {p.shared_codes, e * code_bytes + mat / 2, Where::device, Layout::fp4_codes, static_cast<uint32_t>(K)};
+            } else if (kind == 1) {
+                ok = is_shape(t, model::DType::f8_e4m3, {R, K / 16});
+                pl = {p.shared_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
+            } else {
+                ok = t.dtype == model::DType::f32 && (t.ndim == 0 || (t.ndim == 1 && t.shape[0] == 1));
+                pl = {p.shared_scale2, (e * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
+            }
+            if (!ok) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
+            uint8_t& f = shared_filled[(e * 3 + proj) * 3 + kind];
             if (f++) return fail("{} appears twice", n);
         } else {
             Region& r = p.regions[dense];
@@ -178,8 +225,14 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     if (p.regions[p.embedding_region].bytes == 0) return fail("the checkpoint has no embed_tokens");
     if (shards != c.split_ngram_parts) return fail("{} n-gram shards found, config says {}", shards, c.split_ngram_parts);
     p.regions[p.ngram_region].bytes = static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
-    for (size_t i = 0; i < filled.size(); ++i)
+    for (size_t i = 0; i < filled.size(); ++i) {
+        if (minicpm && i % 4 == 3) continue;   // no input_scale in a MiniCPM checkpoint
         if (!filled[i]) return fail("expert tensor missing: layer {} expert {} matrix {} kind {}", i / 12 / E, i / 12 % E, i / 4 % 3, i % 4);
+    }
+    if (minicpm)
+        for (size_t i = 0; i < shared_filled.size(); ++i)
+            if (!shared_filled[i])
+                return fail("shared expert tensor missing: layer {} matrix {} kind {}", i / 9, i / 3 % 3, i % 3);
 
     // ---- drafter tensors
     if (with_drafter) {

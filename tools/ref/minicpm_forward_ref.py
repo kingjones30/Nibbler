@@ -44,6 +44,7 @@ from empty state.
     python -I tools/ref/minicpm_forward_ref.py --ids 1,2,3 --save out.npz
 Option --model-dir DIR: the checkpoint folder (default below).
 Option --save FILE.npz: writes the last-position logits (float32 [V]) and ids.
+Option --expect-out FILE: writes the layer RMS lines + top-10 (the test's --expect input).
 """
 from __future__ import annotations
 
@@ -533,6 +534,7 @@ def main(argv: list[str]) -> int:
     ids: list[int] | None = None
     text: str | None = None
     save: str | None = None
+    expect_out: str | None = None
     rest = []
     i = 0
     while i < len(argv):
@@ -548,6 +550,9 @@ def main(argv: list[str]) -> int:
         elif argv[i] == "--save":
             save = argv[i + 1]
             i += 2
+        elif argv[i] == "--expect-out":
+            expect_out = argv[i + 1]
+            i += 2
         else:
             rest.append(argv[i])
             i += 1
@@ -561,14 +566,20 @@ def main(argv: list[str]) -> int:
         return 2
     m = Model()
     _, logits, rms, secs = m.forward(full)
+    lines: list[str] = []
     for L, r in enumerate(rms[1:]):
-        _out(f"layer {L:2d} rms {r:.6f}")
+        lines.append(f"layer {L:2d} rms {r:.6f}")
     lp = logits[0].astype(f64)
     lp = lp - lp.max()
     lp = lp - math.log(float(np.exp(lp).sum()))
     top = np.argsort(-lp, kind="stable")[:10]
     for t in top:
-        _out(f"{int(t):7d} {float(logits[0, t]):12.5f} {float(lp[t]):9.4f} {tok.decode([int(t)])!r}")
+        lines.append(f"{int(t):7d} {float(logits[0, t]):12.5f} {float(lp[t]):9.4f} {tok.decode([int(t)])!r}")
+    for ln in lines:
+        _out(ln)
+    if expect_out:
+        Path(expect_out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _out(f"wrote {expect_out}")
     if save:
         np.savez(save, logits=np.asarray(logits[0]), ids=np.asarray(full, np.int64))
         _out(f"saved {save}")

@@ -45,6 +45,10 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     // table), so a helper thread would not overlap it with the read loop's kernel launches: done here, first.
     for (Region& r : p.regions) {
         if (r.where != Where::mapped) continue;
+        if (r.bytes == 0) {   // MiniCPM has no n-gram table: nothing to pin
+            r.ptr = r.host = nullptr;
+            continue;
+        }
         auto span = arena.mapped(r.bytes, r.tag);
         if (!span) return std::unexpected(span.error());
         r.ptr = span->dev;
@@ -158,9 +162,24 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     mark("conversions done");
     w->scale2_host_.resize(p.regions[p.expert_scale2].bytes / 4);
     w->input_scale_host_.resize(p.regions[p.expert_input_scale].bytes / 4);
+    w->shared_host_.resize(p.regions[p.shared_scale2].bytes / 4);
     FP4_CUDA(cudaMemcpy(w->scale2_host_.data(), p.regions[p.expert_scale2].ptr, p.regions[p.expert_scale2].bytes, cudaMemcpyDeviceToHost));
-    FP4_CUDA(cudaMemcpy(w->input_scale_host_.data(), p.regions[p.expert_input_scale].ptr, p.regions[p.expert_input_scale].bytes,
-                        cudaMemcpyDeviceToHost));
+    if (!w->input_scale_host_.empty())
+        FP4_CUDA(cudaMemcpy(w->input_scale_host_.data(), p.regions[p.expert_input_scale].ptr,
+                            p.regions[p.expert_input_scale].bytes, cudaMemcpyDeviceToHost));
+    if (!w->shared_host_.empty())
+        FP4_CUDA(cudaMemcpy(w->shared_host_.data(), p.regions[p.shared_scale2].ptr, p.regions[p.shared_scale2].bytes,
+                            cudaMemcpyDeviceToHost));
+    if (p.config.kind == model::Kind::minicpm) {
+        // compressed-tensors stores the reciprocal of modelopt's weight_scale_2: the engine multiplies by scale2,
+        // so the loaded values are inverted once here, on the host and on the device (docs/minicpm/02, last section).
+        for (float& v : w->scale2_host_) v = 1.0f / v;
+        for (float& v : w->shared_host_) v = 1.0f / v;
+        FP4_CUDA(cudaMemcpy(p.regions[p.expert_scale2].ptr, w->scale2_host_.data(),
+                            p.regions[p.expert_scale2].bytes, cudaMemcpyHostToDevice));
+        FP4_CUDA(cudaMemcpy(p.regions[p.shared_scale2].ptr, w->shared_host_.data(),
+                            p.regions[p.shared_scale2].bytes, cudaMemcpyHostToDevice));
+    }
     auto make_refs = [&](const model::TensorIndex& idx, const std::vector<Placed>& placed, std::vector<WeightRef>& out) -> Result<void> {
         out.resize(idx.tensors().size());
         for (size_t i = 0; i < out.size(); ++i) {
@@ -226,8 +245,27 @@ ExpertLayer Weights::experts(int layer) const {
     x.scale2 = static_cast<const float*>(plan_.regions[plan_.expert_scale2].ptr) + first * 3;
     x.input_scale = static_cast<const float*>(plan_.regions[plan_.expert_input_scale].ptr) + first * 3;
     x.scale2_host = std::span<const float>(scale2_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);
-    x.input_scale_host = std::span<const float>(input_scale_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);
+    if (!input_scale_host_.empty())
+        x.input_scale_host =
+            std::span<const float>(input_scale_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);
     return x;
+}
+
+SharedMatrix Weights::shared(int layer, int proj) const {
+    SharedMatrix m;
+    const model::TextConfig& c = plan_.config;
+    if (c.kind != model::Kind::minicpm || layer < 0 || layer >= c.layers || proj < 0 || proj > 2) return m;
+    const uint64_t code_stride = 3ull * c.moe_intermediate * c.hidden / 2;
+    const uint64_t scale_stride = 3ull * c.moe_intermediate * c.hidden / 16;
+    const uint64_t mat = static_cast<uint64_t>(proj) * static_cast<uint64_t>(c.moe_intermediate * c.hidden);
+    m.rows = proj == 2 ? c.hidden : c.moe_intermediate;
+    m.cols = proj == 2 ? c.moe_intermediate : c.hidden;
+    m.codes = static_cast<const uint8_t*>(plan_.regions[plan_.shared_codes].ptr) + layer * code_stride + mat / 2;
+    m.scales = static_cast<const uint8_t*>(plan_.regions[plan_.shared_scales].ptr) + layer * scale_stride + mat / 16;
+    const size_t gi = static_cast<size_t>(layer * 3 + proj);
+    m.scale2 = static_cast<const float*>(plan_.regions[plan_.shared_scale2].ptr)[gi];
+    m.scale2_host = shared_host_[gi];
+    return m;
 }
 
 model::MatrixDesc Weights::matrix(std::string_view name) const {
@@ -242,18 +280,23 @@ model::MatrixDesc Weights::matrix(std::string_view name) const {
         return m;
     }
     if (r->layout != Layout::fp4_codes) return m;
-    const std::string base(name.substr(0, name.size() - std::string_view("weight").size()));
+    // The scale tensors beside the codes: modelopt names (weight_scale, weight_scale_2) or compressed-tensors
+    // names (weight_packed beside weight_scale, weight_global_scale). The loaded host values are already in the
+    // engine's convention (weight_global_scale inverted at load).
+    const bool packed = name.ends_with("weight_packed");
+    const std::string base(name.substr(0, name.size() - (packed ? std::string_view("weight_packed") : std::string_view("weight")).size()));
     const WeightRef* s = find(base + "weight_scale");
-    const WeightRef* g = find(base + "weight_scale_2");
+    const WeightRef* g = packed ? find(base + "weight_global_scale") : find(base + "weight_scale_2");
     if (!s || !g) return m;
-    const size_t gi = static_cast<size_t>((static_cast<const uint8_t*>(g->ptr) -
-                                           static_cast<const uint8_t*>(plan_.regions[plan_.expert_scale2].ptr)) / 4);
+    const uint8_t* base_ptr =
+        static_cast<const uint8_t*>(packed ? plan_.regions[plan_.shared_scale2].ptr : plan_.regions[plan_.expert_scale2].ptr);
+    const size_t gi = static_cast<size_t>((static_cast<const uint8_t*>(g->ptr) - base_ptr) / 4);
     m.fmt = model::Format::nvfp4_frag;
     m.rows = static_cast<int>(r->info->shape[0]);
     m.cols = static_cast<int>(r->info->shape[1] * 2);
     m.w = r->ptr;
     m.scale = s->ptr;
-    m.scale2 = scale2_host_[gi];
+    m.scale2 = packed ? shared_host_[gi] : scale2_host_[gi];
     return m;
 }
 

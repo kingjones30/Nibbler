@@ -52,8 +52,22 @@ Result<TextConfig> load_text_config(const std::filesystem::path& config_json) {
     if (!doc.parse(*text)) return fail("{} is not JSON", config_json.string());
     const json::Value& tc = doc.root()["text_config"];
     if (!tc.is_object()) return fail("{} has no text_config", config_json.string());
+    // The model kind (docs/minicpm): MiniCPM's architectures hold MiniCPMV4_7ForConditionalGeneration and its text
+    // config is qwen3_5_moe_text; anything else is the original Qwen4 model. The check reads only, so the Qwen4
+    // path below keeps its exact behaviour.
+    Kind kind = Kind::qwen4;
+    if (const json::Value* a = doc.root().find("architectures"); a && a->is_array()) {
+        for (const json::Value& v : a->items())
+            if (v.is_string() && v.as_string() == "MiniCPMV4_7ForConditionalGeneration") kind = Kind::minicpm;
+    }
+    if (kind == Kind::minicpm) {
+        const json::Value* mt = tc.find("model_type");
+        if (!mt || !mt->is_string() || mt->as_string() != "qwen3_5_moe_text")
+            return fail("{}: MiniCPM architecture without text_config.model_type qwen3_5_moe_text", config_json.string());
+    }
     Reader r{tc, "text_config", {}};
     TextConfig c;
+    c.kind = kind;
     c.hidden = r.i("hidden_size");
     c.layers = r.i("num_hidden_layers");
     c.vocab = r.i("vocab_size");
@@ -61,8 +75,13 @@ Result<TextConfig> load_text_config(const std::filesystem::path& config_json) {
     c.experts_per_token = r.i("num_experts_per_tok");
     c.moe_intermediate = r.i("moe_intermediate_size");
     c.shared_intermediate = r.i("shared_expert_intermediate_size");
-    c.hc_count = r.i("hc_count");
-    c.hc_lowrank = r.i("hc_lowrank");
+    if (kind == Kind::qwen4) {
+        // Qwen4-only structure (hyper-connections, PLE / n-gram, QSA indexer): required there, absent in MiniCPM
+        // (plain residuals + norms, no n-gram memory, dense causal full attention). MiniCPM keeps the defaults
+        // (zeros, ple_layer -1).
+        c.hc_count = r.i("hc_count");
+        c.hc_lowrank = r.i("hc_lowrank");
+    }
     c.heads = r.i("num_attention_heads");
     c.kv_heads = r.i("num_key_value_heads");
     c.head_dim = r.i("head_dim");
@@ -71,15 +90,17 @@ Result<TextConfig> load_text_config(const std::filesystem::path& config_json) {
     c.linear_key_dim = r.i("linear_key_head_dim");
     c.linear_value_dim = r.i("linear_value_head_dim");
     c.linear_conv = r.i("linear_conv_kernel_dim");
-    c.ple_embed_dim = r.i("ple_embed_dim");
-    c.ngram_size = r.i("ngram_size");
-    c.heads_per_ngram = r.i("heads_per_ngram");
-    c.split_ngram_parts = r.i("split_ngram_parts");
-    c.ple_conv = r.i("ple_conv_kernel_size");
-    c.indexer_heads = r.i("indexer_n_heads");
-    c.indexer_head_dim = r.i("indexer_head_dim");
-    c.indexer_budget = r.i("indexer_budget");
-    c.indexer_compress = r.i("indexer_compress_ratio");
+    if (kind == Kind::qwen4) {
+        c.ple_embed_dim = r.i("ple_embed_dim");
+        c.ngram_size = r.i("ngram_size");
+        c.heads_per_ngram = r.i("heads_per_ngram");
+        c.split_ngram_parts = r.i("split_ngram_parts");
+        c.ple_conv = r.i("ple_conv_kernel_size");
+        c.indexer_heads = r.i("indexer_n_heads");
+        c.indexer_head_dim = r.i("indexer_head_dim");
+        c.indexer_budget = r.i("indexer_budget");
+        c.indexer_compress = r.i("indexer_compress_ratio");
+    }
     c.rms_eps = r.d("rms_norm_eps");
     if (!r.missing.empty()) return fail("{}: missing or not numbers:{}", config_json.string(), r.missing);
     for (const json::Value& v : tc["layer_types"].items()) {
@@ -90,6 +111,7 @@ Result<TextConfig> load_text_config(const std::filesystem::path& config_json) {
     }
     if (static_cast<int>(c.layer_kind.size()) != c.layers)
         return fail("{}: {} layer types for {} layers", config_json.string(), c.layer_kind.size(), c.layers);
+    if (kind == Kind::minicpm) return c;   // no PLE: ple_layer stays -1, and the Qwen4-only keys above stay 0
     const auto ple = tc["ple_layer_ids"].items();
     if (ple.size() != 1 || !ple[0].is_int64()) return fail("{}: expected exactly one ple_layer_ids entry", config_json.string());
     // ple_layer_ids counts from 1: its tensors are named layers.<id - 1>.ple (docs/spec/05 2).

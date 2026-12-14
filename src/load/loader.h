@@ -90,6 +90,9 @@ public:
     uint32_t ngram_region = UINT32_MAX, embedding_region = UINT32_MAX;
     uint32_t expert_codes = UINT32_MAX, expert_scales = UINT32_MAX, expert_scale2 = UINT32_MAX,
              expert_input_scale = UINT32_MAX;
+    // MiniCPM's NVFP4 shared experts (one expert's footprint per layer; unused for Qwen4, whose shared experts are
+    // BF16 on the dense branch).
+    uint32_t shared_codes = UINT32_MAX, shared_scales = UINT32_MAX, shared_scale2 = UINT32_MAX;
 
     uint64_t device_bytes() const;   // the device block the weights need (regions with their alignment)
     uint64_t mapped_bytes() const;   // mapped regions (without the loader's own ring)
@@ -134,11 +137,22 @@ struct ExpertLayer {
     int rows_gate_up = 0, hidden = 0, intermediate = 0;
 };
 
+// One NVFP4 matrix of a MiniCPM shared expert (fragment order, as the loader leaves it).
+struct SharedMatrix {
+    const uint8_t* codes = nullptr;   // [rows][cols/2] in fragment order
+    const uint8_t* scales = nullptr;  // [rows][cols/16] in K3 scale order
+    float scale2 = 1.0f;              // 1 / weight_global_scale (inverted at load)
+    float scale2_host = 1.0f;
+    int rows = 0, cols = 0;
+};
+
 class Weights {
 public:
     const WeightRef* find(std::string_view name) const;           // main checkpoint names
     const WeightRef* find_drafter(std::string_view name) const;   // drafter names
     ExpertLayer experts(int layer) const;
+    // A MiniCPM shared expert's projection (proj 0 gate, 1 up, 2 down) of a layer.
+    SharedMatrix shared(int layer, int proj) const;
     // A 2-D main tensor as a matrix: BF16 as shipped, or for an expert's {gate,up,down}_proj.weight its
     // fragment-ordered codes with scales and weight_scale_2. Rows 0 if the name is not a matrix.
     model::MatrixDesc matrix(std::string_view name) const;
@@ -153,7 +167,7 @@ private:
     LoadStats stats_;
     std::vector<WeightRef> main_, drafter_;
     std::vector<std::vector<uint8_t>> constants_;   // host copies of the small constants
-    std::vector<float> scale2_host_, input_scale_host_;
+    std::vector<float> scale2_host_, input_scale_host_, shared_host_;
 };
 
 // Allocates the plan's device regions from `arena` (call it right after Arena::create, before anything else),

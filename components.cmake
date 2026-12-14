@@ -20,6 +20,7 @@ set(FP4_ALL_COMPONENTS
     src/model
     src/load
     tests/load
+    tests/minicpm
     src/kern/gdn
     tests/kern/gdn
     src/kern/qsa

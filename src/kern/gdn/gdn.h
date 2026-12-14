@@ -87,6 +87,9 @@ struct Layer {
     float* qs;                     // [rows][2048] window scratch (scaled normalised q), may be shared by all layers
     float* out;  int ld_out;       // r [rows][4096], the input of out_proj
     float* o_debug;                // optional [rows][4096] raw recurrence output o (tests); nullptr in the engine
+    // The gated output norm's gate: false = sigmoid (Qwen4), true = SiLU (MiniCPM, docs/minicpm/02). The false path
+    // keeps its exact operations; the flag only selects the gate.
+    bool silu_gate = false;
     const Slot* slots;             // [max_slots]
     int max_slots;
     // Optional 16-bit output (chunk mode only): r rounded once (RN) to bf16, [rows][4096] at stride ld_out16, the

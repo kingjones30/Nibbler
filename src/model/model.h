@@ -66,8 +66,14 @@ private:
 
 enum class LayerKind : uint8_t { gdn, qsa };   // linear_attention (Gated DeltaNet) / full_attention (QSA)
 
+// The checkpoint family. Decided from config.json's architectures / text_config.model_type (config.cpp). Qwen4 is
+// the original Nibbler model; MiniCPM is the MiniCPM-V 4.7 text backbone (qwen3_5_moe). Every change the kind
+// selects is either kind-neutral or taken only for MiniCPM; the Qwen4 path keeps its exact behaviour.
+enum class Kind : uint8_t { qwen4, minicpm };
+
 // text_config of the main checkpoint: the values the engine uses (docs/spec/01..07).
 struct TextConfig {
+    Kind kind = Kind::qwen4;
     int hidden = 0;
     int layers = 0;
     int vocab = 0;

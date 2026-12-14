@@ -79,6 +79,15 @@ __device__ __forceinline__ void sigm_n(const float (&x)[N], float (&y)[N]) {
     }
 }
 
+// SiLU of N values (MiniCPM's gated output norm, gdn.h silu_gate): x * sigmoid(x), same branch-free form.
+template <int N>
+__device__ __forceinline__ void silu_n(const float (&x)[N], float (&y)[N]) {
+    float g[N];
+    sigm_n(x, g);
+#pragma unroll
+    for (int i = 0; i < N; ++i) y[i] = __fmul_rn(x[i], g[i]);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Per-row input math (spec 02 steps 2-7), shared by prep and the chunk producers so both give the same bits.
 // A warp owns one 128-channel group, lane l the channels c0 = 128 g + 4 l .. + 3.
@@ -456,7 +465,8 @@ __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const f
     for (int m = 16; m >= 1; m >>= 1)
 #pragma unroll
         for (int k = 0; k < N; ++k) ss[k] = __fadd_rn(ss[k], __shfl_xor_sync(0xffffffffu, ss[k], m));
-    sigm_n(zv, sg);
+    if (L.silu_gate) silu_n(zv, sg);   // MiniCPM's gated output norm (docs/minicpm/02)
+    else sigm_n(zv, sg);               // Qwen4's: unchanged
 #pragma unroll
     for (int k = 0; k < N; ++k) {
         if (r0 + k * kStep >= pn) break;
