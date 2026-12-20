@@ -35,6 +35,9 @@ __device__ void copy_piece(uint8_t* dst, const uint8_t* src, uint32_t bytes, uin
         const uint32_t body = (bytes - head) & ~7u;
         copy_words<uint2>(dst + head, src + head, body, tid, nthreads);
         copy_words<uint32_t>(dst + head + body, src + head + body, bytes - head - body, tid, nthreads);
+    } else if (((a ^ b) & 1) == 0) {
+        // 2-byte co-aligned only (the DSpark file: its 2-byte confidence bias shifts every tensor by 2).
+        copy_words<uint16_t>(dst, src, bytes, tid, nthreads);
     } else {
         copy_words<uint32_t>(dst, src, bytes, tid, nthreads);
     }

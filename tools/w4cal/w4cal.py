@@ -78,8 +78,8 @@ class Safetensors:
             return np.frombuffer(f.read(b - a), np.uint8), t
 
 
-def model_tensor(name, wmap):
-    st = Safetensors(os.path.join(MODEL, wmap[name]))
+def model_tensor(name, wmap, model=MODEL):
+    st = Safetensors(os.path.join(model, wmap[name]))
     b, t = st.raw(name)
     assert t['dtype'] == 'BF16', (name, t['dtype'])
     return (b.view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(t['shape'])
@@ -183,6 +183,61 @@ def proxy(D, H):
     return float(np.einsum('nk,nk->', D @ H.astype(np.float32), D, dtype=np.float64))
 
 
+# ------------------------------------------------------------------------------------------------ int8 grid
+# Calibrated int8 (the engine's K8 form, src/kern/prod/k8.h): per-row scale amax / 127, GPTQ error feedback
+# on the int8 grid. Codes are stored excess-128 in K8 fragment order (k8_offset), scales as F32 per row.
+def gptq_int8(W, H, damp, block):
+    """Returns (codes [N][K] int16 in [-127, 127], dequantised, scales [N])"""
+    N, K = W.shape
+    s = (np.abs(W).max(1) / 127).astype(np.float32)
+    safe = np.where(s > 0, s, 1)
+    H = H.copy()
+    dead = np.diag(H) <= 0
+    H[dead, dead] = 1
+    W = W.copy()
+    W[:, dead] = 0
+    H[np.diag_indices(K)] += damp * np.mean(np.diag(H))
+    perm = np.argsort(-np.diag(H), kind='stable')
+    inv = np.argsort(perm)
+    Wp = W[:, perm].astype(np.float32)
+    Hp = H[np.ix_(perm, perm)]
+    L = np.linalg.cholesky(Hp)
+    Linv = np.linalg.inv(L)
+    Hinv = Linv.T @ Linv
+    U = np.linalg.cholesky(Hinv).T.astype(np.float32)
+    Q = np.zeros_like(Wp)
+    C = np.zeros(Wp.shape, np.int16)
+    for i1 in range(0, K, block):
+        i2 = min(i1 + block, K)
+        W1 = Wp[:, i1:i2].copy()
+        E1 = np.zeros_like(W1)
+        U1 = U[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            w = W1[:, i]
+            c = np.clip(np.rint(w / safe), -127, 127)
+            q = np.where(s > 0, c * safe, 0)
+            Q[:, i1 + i] = q
+            C[:, i1 + i] = c.astype(np.int16)
+            e = (w - q) / U1[i, i]
+            W1[:, i:] -= np.outer(e, U1[i, i:])
+            E1[:, i] = e
+        Wp[:, i2:] -= E1 @ U[i1:i2, i2:]
+    return C[:, inv], Q[:, inv], s
+
+
+def k8_fragment(codes):
+    """int16 codes [N][K] natural order -> uint8 excess-128 in K8 fragment order (k8.h k8_offset)"""
+    N, K = codes.shape
+    r = np.arange(N)[:, None]
+    c = np.arange(K)[None, :]
+    tile, g, hi = r >> 4, r & 7, (r >> 3) & 1
+    s, t, b = c >> 6, (c >> 4) & 3, c & 15
+    idx = ((tile * (K >> 6) + s) * 32 + 4 * g + t) * 32 + hi * 16 + b
+    out = np.empty(N * K, np.uint8)
+    out[idx.ravel()] = (codes + 128).astype(np.uint8).ravel()
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ jobs
 def parts_of(typ, l):
     p = f'model.language_model.layers.{l}.'
@@ -204,6 +259,8 @@ def parts_of(typ, l):
         return [p + 'mlp.shared_expert.' + s for s in ('gate_proj', 'up_proj')], 'sh_in'
     if typ == 'shared_down':
         return [p + 'mlp.shared_expert.down_proj'], 'sh_down'
+    if typ == 'head':   # MiniCPM (layer 40 in the Hessian index): the lm_head matrix, its own scale2
+        return ['lm_head'], 'head_in'
     raise ValueError(typ)
 
 
@@ -212,11 +269,13 @@ SHARED_LAYERS = range(20)   # engine kSharedLayers: the shared expert is K8 (and
 
 def type_has_layer(typ, l):
     if typ.startswith('gdn'):
-        return l % 4 != 3
+        return l < 40 and l % 4 != 3
     if typ.startswith('attn'):
-        return l % 4 == 3
+        return l < 40 and l % 4 == 3
     if typ.startswith('shared'):
         return l in SHARED_LAYERS
+    if typ == 'head':
+        return l == 40
     raise ValueError(typ)
 
 
@@ -240,12 +299,36 @@ def job(a):
     typ, l, opt = a
     t0 = time.time()
     os.environ.setdefault('OPENBLAS_NUM_THREADS', '2')
-    wmap = json.load(open(os.path.join(MODEL, 'model.safetensors.index.json')))['weight_map']
+    wmap = json.load(open(os.path.join(opt.get('model', MODEL), 'model.safetensors.index.json')))['weight_map']
     names, hwhat = parts_of(typ, l)
-    Ws = [model_tensor(n + '.weight', wmap) for n in names]
+    Ws = [model_tensor(n + '.weight', wmap, opt.get('model', MODEL)) for n in names]
     rows = [w.shape[0] for w in Ws]
     W = np.concatenate(Ws, 0).astype(np.float32)
     H, nrows = load_hess(opt['hess'], l, hwhat)
+    if opt.get('grid') == 'int8':   # calibrated int8 (K8 form): GPTQ on the int8 grid, K8 fragment order out
+        if opt['gptq']:
+            C, Q, srow = gptq_int8(W, H, opt['damp'], opt['block'])
+        else:
+            srow = (np.abs(W).max(1) / 127).astype(np.float32)
+            safe = np.where(srow > 0, srow, 1)
+            C = np.clip(np.rint(W / safe[:, None]), -127, 127).astype(np.int16)
+            Q = np.where(srow > 0, C * safe, 0).astype(np.float32)
+        res = {'type': typ, 'layer': l, 'names': names, 'rows': rows, 's2': 0.0, 'hrows': nrows}
+        if opt.get('eval'):
+            He, _ = load_hess(opt['eval'], l, hwhat)
+            Hf = He.astype(np.float32)
+            srow_r = (np.abs(W).max(1) / 127).astype(np.float32)
+            safe_r = np.where(srow_r > 0, srow_r, 1)
+            Qr = np.where(srow_r > 0, np.clip(np.rint(W / safe_r[:, None]), -127, 127) * safe_r, 0)
+            res['eval'] = {'base': proxy(W, Hf), 'rtn': proxy(W - Qr, Hf), 'own': proxy(W - Q, Hf)}
+        if opt.get('out'):
+            packed, off = [], 0
+            for n, r in zip(names, rows):
+                packed.append((n, k8_fragment(C[off:off + r]), srow[off:off + r].copy()))
+                off += r
+            res['packed8'] = packed
+        res['seconds'] = time.time() - t0
+        return res
     s2 = np.float32(np.abs(W).max() / (6 * 448)) * np.float32(opt.get('s2f', 1.0))
     d = np.diag(H)
     sc = scale_search(W, s2, d, opt['offsets']) if opt['offsets'] else rtn_codes(W, s2)
@@ -312,6 +395,9 @@ def main():
     ap.add_argument('--no-gptq', action='store_true')
     ap.add_argument('--s2f', type=float, default=1.0)
     ap.add_argument('--jobs', type=int, default=8)
+    ap.add_argument('--grid', default='nvfp4', choices=('nvfp4', 'int8'),
+                    help='quantisation grid: nvfp4 (default) or int8 (the engine K8 form, fragment order)')
+    ap.add_argument('--model', default='', help='checkpoint folder (default: MODEL, the Qwen4 checkpoint)')
     ap.add_argument('--corpus', default='', help='corpus.json of the calibration set (sha256 for the manifest)')
     ap.add_argument('--merge', default='', help='side file whose other tensors are copied into --out')
     a = ap.parse_args()
@@ -321,8 +407,10 @@ def main():
     else:
         offsets = []
     opt = {'hess': a.hess, 'eval': a.eval, 'ref': a.ref, 'out': a.out, 'damp': a.damp, 'block': a.block,
-           'offsets': offsets, 'gptq': not a.no_gptq, 's2f': a.s2f}
+           'offsets': offsets, 'gptq': not a.no_gptq, 's2f': a.s2f, 'model': a.model or MODEL, 'grid': a.grid}
     layers = [int(x) for x in a.layers.split(',')] if a.layers else list(range(40))
+    if 'head' in a.types.split(','):
+        layers = layers + [40]   # the lm_head job (its Hessian sits at layer 40)
     jobs = []
     for typ in a.types.split(','):
         for l in layers:
@@ -350,6 +438,12 @@ def main():
     if a.out:
         tensors = []
         for r in sorted(results, key=lambda r: (r['layer'], r['type'])):
+            if a.grid == 'int8':   # K8 form: fragment-order excess-128 codes [N][K], F32 row scales [N]
+                for n, frag, srow in r.get('packed8', []):
+                    n_row = srow.shape[0]
+                    tensors.append((n + '.weight', 'U8', (n_row, len(frag) // n_row), frag.tobytes()))
+                    tensors.append((n + '.weight_scale', 'F32', (n_row,), srow.astype(np.float32).tobytes()))
+                continue
             for n, cw, sc in r['packed']:
                 tensors.append((n + '.weight', 'U8', cw.shape, cw.tobytes()))
                 tensors.append((n + '.weight_scale', 'F8_E4M3', sc.shape, sc.tobytes()))
@@ -370,13 +464,15 @@ def main():
         write_safetensors(a.out, tensors)
         h = hashlib.sha256(open(a.out, 'rb').read()).hexdigest()
         man = {'side_file': os.path.basename(a.out), 'size': os.path.getsize(a.out), 'sha256': h,
-               'method': 'Hessian-weighted E4M3 scale search, then GPTQ (static act order, fixed natural 16-blocks)'
-                         if opt['gptq'] else 'Hessian-weighted E4M3 scale search, RTN',
+               'method': ('GPTQ on the int8 grid (per-row amax/127 scales, K8 fragment order)'
+                          if a.grid == 'int8' else
+                          'Hessian-weighted E4M3 scale search, then GPTQ (static act order, fixed natural 16-blocks)'
+                          if opt['gptq'] else 'Hessian-weighted E4M3 scale search, RTN'),
                'params': {'damp': a.damp, 'block': a.block, 'scale_code_offsets': offsets, 'scale2': 'amax/(6*448) per group'
                           + (f' x {a.s2f}' if a.s2f != 1 else ''), 'scale2_groups': 'GDN in_proj [a;b;qkv;z] one; others own'},
                'hessians': {'dirs': [os.path.basename(os.path.normpath(d)) for d in a.hess], 'rows': results[0]['hrows'] if results else 0},
                'calibration': json.load(open(a.corpus)) if a.corpus else None,
-               'source': os.path.basename(MODEL), 'tool': 'Nibbler tools/w4cal/w4cal.py',
+               'source': os.path.basename(opt['model']), 'tool': 'Nibbler tools/w4cal/w4cal.py',
                'matrices': [{'type': r['type'], 'layer': r['layer'], 'names': r['names'], 'scale2': r['s2'],
                              **({'proxy': r['eval']} if 'eval' in r else {})} for r in results],
                'merged_from': merged}

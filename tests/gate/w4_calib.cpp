@@ -30,12 +30,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string corpus = argv[1], out_dir = argv[2];
+    std::string model_dir;   // --model-dir: another checkpoint (default: CoreOptions' own)
     std::string stage = "gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8";
     long long d0 = 0, d1 = 1ll << 40, max_tokens = 1ll << 40;
     int seq = 8192;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--stage") stage = v;
+        else if (a == "--model-dir") model_dir = v;
         else if (a == "--docs") {
             d0 = std::atoll(v.c_str());
             const size_t p = v.find('-');
@@ -65,6 +67,7 @@ int main(int argc, char** argv) {
     _putenv_s("NIBBLER_STAGE2", stage.c_str());
     _putenv_s("NIBBLER_W4_HESS", out_dir.c_str());
     engine::CoreOptions o;
+    if (!model_dir.empty()) o.model_dir = model_dir;
     text::Tokenizer tok;
     std::string err;
     if (!tok.load(o.model_dir, &err)) {

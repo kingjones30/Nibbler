@@ -128,7 +128,23 @@ int main(int argc, char** argv) {
     const fp4::model::ModelPaths mp = fp4::model::find_models(mf, exe_dir());
     std::printf("nibbler: model files: %s\n", fp4::model::describe_models(mp).c_str());
     std::fflush(stdout);
-    if (const std::string missing = fp4::model::missing_model_file(mp, !fake, true); !missing.empty()) {
+    // MiniCPM-V 4.7 text (docs/minicpm): detect from the checkpoint kind. Its drafter is DSpark
+    // (docs/minicpm/05): used when --drafter-dir names it, or when the default DSpark folder is found.
+    const bool minicpm = fp4::model::is_minicpm_model(mp.model_dir);
+    std::string mc_drafter_dir;
+    bool mc_dspark = false;
+    if (minicpm) {
+        mc_drafter_dir = !mf.drafter_dir.empty() ? mp.drafter_dir : mp.dspark_dir;
+        std::error_code ec;
+        mc_dspark = !mf.drafter_dir.empty() || std::filesystem::is_directory(mc_drafter_dir, ec);
+        std::printf(mc_dspark ? "nibbler: MiniCPM-V 4.7 text model with the DSpark drafter (%s), text only\n"
+                              : "nibbler: MiniCPM-V 4.7 text model: no drafter, text only\n",
+                    mc_drafter_dir.c_str());
+    }
+    fp4::model::ModelPaths mpd = mp;
+    if (minicpm) mpd.drafter_dir = mc_drafter_dir;
+    if (const std::string missing = fp4::model::missing_model_file(mpd, !fake, minicpm ? mc_dspark : true, minicpm);
+        !missing.empty()) {
         std::fprintf(stderr, "nibbler: %s", missing.c_str());
         return 1;
     }
@@ -150,6 +166,10 @@ int main(int argc, char** argv) {
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
     // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
     // Workspace: the largest picture (pixels / 256 patch rows) or a video frame group (768 rows = 3072 patches).
+    if (minicpm && cfg.vision.enabled) {
+        std::fprintf(stderr, "nibbler: the MiniCPM text model serves text only: restart with --no-vision\n");
+        return 1;
+    }
     const int64_t max_patch_rows = std::max<int64_t>(cfg.vision.image_max_pixels / 256, 4096);
     const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
     std::unique_ptr<fp4::server::TowerBackend> tower;
@@ -181,9 +201,19 @@ int main(int argc, char** argv) {
         engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
     } else {
 #ifdef FP4_WITH_ENGINE
+        if (minicpm && fo.n_ctx == 524288) {
+            fo.n_ctx = 32768;
+            std::printf("nibbler: MiniCPM context %d (the model serves at most 32768)\n", fo.n_ctx);
+        }
+        if (minicpm && fo.n_ctx > 32768) {
+            std::fprintf(stderr, "nibbler: the MiniCPM text model serves a context of at most 32768, not %d\n",
+                         fo.n_ctx);
+            return 1;
+        }
         fp4::Settings es;
         es.model_dir = model_dir;
-        es.drafter_dir = mp.drafter_dir;
+        es.drafter = minicpm ? mc_dspark : true;
+        es.drafter_dir = minicpm ? mc_drafter_dir : mp.drafter_dir;
         es.w4_file = mp.w4_file;
         es.max_context = fo.n_ctx;
         es.slots = fo.slots;

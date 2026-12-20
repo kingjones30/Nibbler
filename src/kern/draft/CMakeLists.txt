@@ -2,6 +2,6 @@
 # 5 layers, candidates through fp4_kern_head, selector lattice and greedy walk. Products through fp4_kern_prod.
 # --fmad=false: the same contraction in every kernel (design A1, "Compiler").
 find_package(CUDAToolkit REQUIRED)
-add_library(fp4_kern_draft STATIC draft.cu rows.cu draft.h)
+add_library(fp4_kern_draft STATIC draft.cu rows.cu draft.h dspark.cu dspark.h)
 target_link_libraries(fp4_kern_draft PUBLIC fp4_kern_head fp4_kern_prod)
 target_compile_options(fp4_kern_draft PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)

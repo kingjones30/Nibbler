@@ -45,8 +45,12 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
         const char* e = std::getenv("NIBBLER_SPEC");
         spec = e && std::string_view(e) == "rs" ? 1 : 0;
     }
-    rs_ = spec == 1 && dflash_ && cfg_.sampling.temperature > 0.0f;
+    // DSpark has no sampled walk or DraftQ: sampled requests keep the greedy walk + sample-and-match (exact).
+    rs_ = spec == 1 && dflash_ && cfg_.sampling.temperature > 0.0f && !core_.dspark_drafter();
     have_drafts_ = have_alt_ = false;
+    dspark_off_ = false;
+    dspark_misses_ = 0;
+    drafts_n_ = 0;
     lookup_.clear();
     if (prompt.empty()) {
         if (error) *error = "empty prompt";
@@ -117,8 +121,37 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
     double v_flash = 0, v_look = 0;
     int d_flash = 0, d_look = 0;
     int l_flash = 0;
-    if (dflash_ && have_drafts_) {
-        const std::span<const float> q(drafts_q_, static_cast<size_t>(std::min(max_drafts, kDraftCount)));
+    const bool dspark = dflash_ && core_.dspark_drafter();
+    if (dspark && have_drafts_ && !dspark_off_) {
+        // DSpark (docs/minicpm/05 section 3): drafts_q_ is the confidence c_j of draft j, so the prefix
+        // survival is prod c_j itself (no calibration bins). Fixed form: offer that many. Adaptive form:
+        // the w <= cap that maximises E(w) / T(1 + w) with the drafter block in T; it must beat a plain
+        // one-row round (1 / T(1) without the block), else this round offers nothing and, after 3 such
+        // judgements in a row, the drafter stays off for the rest of the request.
+        const int avail = std::min(max_drafts, drafts_n_);
+        if (cfg_.dspark_fixed > 0) {
+            d_flash = std::min(cfg_.dspark_fixed, avail);
+            double c = 1.0, e = 1.0;
+            for (int j = 0; j < d_flash; ++j) c *= std::clamp(drafts_q_[j], 0.0f, 1.0f), e += c;
+            v_flash = e / cost.ms(1 + d_flash, true);
+        } else {
+            const int cap = std::min(avail, std::max(1, cfg_.dspark_cap));
+            double c = 1.0, e = 1.0, bv = 1.0 / cost.ms(1, false);
+            int bw = 0;
+            for (int w = 1; w <= cap; ++w) {
+                c *= std::clamp(drafts_q_[w - 1], 0.0f, 1.0f), e += c;
+                const double v = e / cost.ms(1 + w, true);
+                if (v > bv) bv = v, bw = w;
+            }
+            d_flash = bw, v_flash = bv;
+            if (bw == 0) {
+                if (++dspark_misses_ >= 3) dspark_off_ = true;
+            } else {
+                dspark_misses_ = 0;
+            }
+        }
+    } else if (dflash_ && have_drafts_) {
+        const std::span<const float> q(drafts_q_, static_cast<size_t>(std::min(max_drafts, drafts_n_)));
         // the tree only for sampled requests: greedy (code) rarely takes a leaf under stage 2 (m5 -2 %)
         const bool tree = tree_ == 2 || (tree_ == 1 && sampled);
         const int max_leaves = tree && have_alt_ && budget >= 2 ? kMaxLeaves : 0;
@@ -151,13 +184,16 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
     // the drafter block runs unless a long, reliable lookup copy makes its drafts unlikely to be wanted next round
     p.drafter = dflash_ && !(p.source == kSourceLookup && p.drafts + 1 >= kSkipDrafterRows &&
                              policy_.acceptance(match_.length) >= kSkipDrafterAcceptance);
+    if (dspark_off_) p.drafter = false;   // DSpark adaptive latch: no block, plain one-row rounds (docs/minicpm/05)
     stat_dstar_ = -1;
     if (p.source == kSourceDflash && core_.expert_stats() && !rs_) {   // measurement: offer every draft, log the rule's
-        stat_dstar_ = p.drafts, p.drafts = std::min(max_drafts, kDraftCount), p.leaves = 0;
+        stat_dstar_ = p.drafts, p.drafts = std::min(max_drafts, drafts_n_), p.leaves = 0;
     }
     double c = 1.0;
     if (p.source == kSourceDflash) {
-        for (int j = 0; j < p.drafts; ++j) c *= calib_.survival(sampled, drafts_q_[j]), p.chance[j] = c;
+        for (int j = 0; j < p.drafts; ++j)
+            c *= dspark ? std::clamp(drafts_q_[j], 0.0f, 1.0f) : calib_.survival(sampled, drafts_q_[j]),
+                p.chance[j] = c;
         for (int k = 0; k < kMaxLeaves && have_alt_ && (tree_ == 2 || (tree_ == 1 && sampled)); ++k) p.leaf_chance[k] = alt_cal_.chance(sampled, k, alt_q_[k]);
         p.leaves_always = tree_ == 2 && have_alt_;
     }
@@ -313,21 +349,22 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
     }
     if (source == kSourceLookup) policy_.update(match_.length, d, out->accepted, rejected);
     if (source == kSourceDflash)   // a kept leaf: the first draft was refused
-        calib_.update(sampled, std::span<const float>(drafts_q_, kDraftCount), d, o.taken ? 0 : out->accepted,
-                      rejected || o.taken);
+        calib_.update(sampled, std::span<const float>(drafts_q_, static_cast<size_t>(drafts_n_)), d,
+                      o.taken ? 0 : out->accepted, rejected || o.taken);
     // the alternatives against the draw t_0, every drafted round (rs: only rounds that offered d_1, since there t_0
     // depends on whether d_1 was offered: a leaf's id is drawn only after d_1 was refused)
     if (plan_alt_ && !forced_round_ && o.emitted >= 1 && (!rs_ || (source == kSourceDflash && d >= 1)))
         for (int k = 0; k < kMaxLeaves; ++k) alt_cal_.update(sampled, k, alt_q_[k], o.token[0] == alt_[k]);
     // the drafter block drafted for the device's last choice: useless when a forced id took its place
     have_drafts_ = o.drafted && (out->forced.empty() || !out->forced.back());
+    drafts_n_ = have_drafts_ ? std::clamp(o.draft_n, 0, kDraftMax) : 0;
     if (have_drafts_) {
-        std::copy(o.draft, o.draft + kDraftCount, drafts_);
-        std::copy(o.draft_q, o.draft_q + kDraftCount, drafts_q_);
+        std::copy(o.draft, o.draft + drafts_n_, drafts_);
+        std::copy(o.draft_q, o.draft_q + drafts_n_, drafts_q_);
         std::copy(o.alt, o.alt + kDraftAlt, alt_);
         std::copy(o.alt_q, o.alt_q + kDraftAlt, alt_q_);
     }
-    have_alt_ = have_drafts_;
+    have_alt_ = have_drafts_ && o.has_alt;
     lookup_.push(out->tokens);
     anchor_ = out->tokens.back();
     generated_ += e;

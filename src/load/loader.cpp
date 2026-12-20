@@ -263,7 +263,7 @@ SharedMatrix Weights::shared(int layer, int proj) const {
     m.codes = static_cast<const uint8_t*>(plan_.regions[plan_.shared_codes].ptr) + layer * code_stride + mat / 2;
     m.scales = static_cast<const uint8_t*>(plan_.regions[plan_.shared_scales].ptr) + layer * scale_stride + mat / 16;
     const size_t gi = static_cast<size_t>(layer * 3 + proj);
-    m.scale2 = static_cast<const float*>(plan_.regions[plan_.shared_scale2].ptr)[gi];
+    m.scale2 = shared_host_[gi];   // the host mirror (inverted at load); the region is device memory, unreadable here
     m.scale2_host = shared_host_[gi];
     return m;
 }

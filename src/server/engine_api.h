@@ -174,7 +174,8 @@ struct StatusSnapshot {
 
 struct Settings {
     std::string model_dir;          // the checkpoint folder
-    std::string drafter_dir;        // the DFlash 2 drafter folder
+    std::string drafter_dir;        // the DFlash 2 drafter folder (empty with drafter = false)
+    bool drafter = true;            // DFlash 2 drafts; false serves without a drafter folder (MiniCPM text)
     std::string w4_file;            // the dense_w4 side file (NIBBLER_W4_FILE overrides it); empty: the engine's default
     int32_t max_context = 524288;
     int32_t slots = 8;

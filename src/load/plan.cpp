@@ -239,8 +239,15 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
         p.drafter_placed.resize(p.drafter.tensors().size());
         for (size_t i = 0; i < p.drafter.tensors().size(); ++i) {
             const model::TensorInfo& t = p.drafter.tensors()[i];
-            if (t.offset % 4 || t.bytes % 4) return fail("drafter tensor {} is not 4-byte aligned", t.name);
-            if (t.name.ends_with("_codebook")) {
+            // DSpark's confidence bias is a single BF16 value (2 bytes); everything else is 4-byte aligned.
+            if (!p.drafter_config.dspark && (t.offset % 4 || t.bytes % 4))
+                return fail("drafter tensor {} is not 4-byte aligned", t.name);
+            if (p.drafter_config.dspark && (t.offset % 2 || t.bytes % 2))
+                return fail("drafter tensor {} is not 2-byte aligned", t.name);
+            // DSpark's 2-byte confidence bias stays in mapped host memory: the loader's device pieces are
+            // 4-byte aligned, and the one value is read by the walk kernel in place.
+            if (t.name.ends_with("_codebook") ||
+                (p.drafter_config.dspark && t.name == "confidence_head.proj.bias")) {
                 const uint32_t r = add_region(p, "host: drafter " + t.name.substr(t.name.rfind('.') + 1), Where::mapped, t.bytes);
                 p.drafter_placed[i] = {r, 0, Where::mapped, Layout::as_stored, 0};
             } else {

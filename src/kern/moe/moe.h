@@ -33,6 +33,13 @@ struct MoeLayer {
     const void* dn_codes = nullptr;  // 256 x kMoeDnCodeBytes: experts.e.down_proj in fragment order
     const void* dn_scales = nullptr; // 256 x kMoeDnScaleBytes
     const float* gu_scale2 = nullptr;// [256] experts.e.gate_proj.weight_scale_2 (== up_proj's, S04 3.2)
+    // MiniCPM (docs/minicpm): gate and up global scales differ, so the gate+up product needs both. When set, the
+    // gate rows use gu_scale2[e] and the up rows gu_up_scale2[e]; null (Qwen4) keeps the single-scale behaviour.
+    const float* gu_up_scale2 = nullptr;
+    // MiniCPM (docs/minicpm): the K-plan (prod.h chains) of the routed gate+up stage; 0 = moe_plans()'s
+    // default (Qwen4). MiniCPM's reference-matching accumulation (the M1 proof's prod_chains for a standalone
+    // gate matrix) is 8; the fused block plan is 4.
+    int gu_chains = 0;
     const float* dn_scale2 = nullptr;// [256] experts.e.down_proj.weight_scale_2
     // Debug input (tests/forward ref_match only; nullptr in the engine): [ncap][8] experts in rank order that
     // replace row r's top-8 choice when force[8 r] >= 0. The row's weights are then its own softmax probabilities
@@ -68,6 +75,11 @@ struct MoeLayer {
     // Tests only (kern_moe_tests storea8): with a8 = 2 and H4, time the prompt kernel as if the down (1) / gate+up (2)
     // / both (3) weights were stored pre-converted (moe_a8_prompt.cuh SIM; the outputs are garbage).
     int a8sim = 0;
+    // MiniCPM (docs/minicpm/04 "Decode speed"): no shared expert inside the MoE block (its sh_gu / sh_down are
+    // zero buffers and the real shared expert runs outside, in the engine). moe() and moe_prompt() then run
+    // router + top-k only, write the routed experts' f16 input directly, and combine with the shared term 0 -
+    // exactly the value the zero weights produced. Never set with sh_gu8 / sh_gu4 / a8.
+    bool no_shared = false;
 };
 inline constexpr int kMoeA8H4 = 0, kMoeA8E1 = 1, kMoeA8E2 = 2;
 inline constexpr int kMoeYf32 = 0, kMoeYf16 = 1;

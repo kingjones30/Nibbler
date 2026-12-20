@@ -20,6 +20,7 @@ namespace fp4::engine {
 
 inline constexpr int kLayers = 40;
 inline constexpr int kVocab = 248320;
+inline constexpr int kVocabMc = 248144;   // MiniCPM-V 4.7 text backbone (docs/minicpm)
 inline constexpr int kTopK = 20;            // candidates per pass from the head (sampler, logprobs)
 inline constexpr int kEndOfTurn = 248046;   // <|im_end|>
 inline constexpr int kEndOfText = 248044;   // <|endoftext|>
@@ -40,6 +41,9 @@ inline constexpr int kMaxStopIds = 16;      // request stop ids the device accep
 
 // DFlash 2 (design section 7): drafts per block, positions a block reads back (the ring keeps the last 2,047).
 inline constexpr int kDraftCount = 7;
+// DSpark for MiniCPM (docs/minicpm/05): drafts per block; WindowOut holds either drafter's drafts.
+inline constexpr int kDsparkCount = 15;
+inline constexpr int kDraftMax = 15;
 inline constexpr int kDraftReach = 2047;
 inline constexpr int kDraftAlt = 8;          // the first position's alternatives per drafted slot (WindowOut::alt)
 
@@ -246,10 +250,12 @@ struct WindowOut {
     int32_t choice[kMaxWindow]{};            // decode: the token every row chose (also beyond the cut; leaves after
                                              // the slot's own rows)
     bool drafted = false;                    // WindowIn::draft: drafts for the anchor token[emitted - 1] at the
-    int32_t draft[kDraftCount]{};            // slot's new position, d_1..d_7, and the walk's share q_j of each
-    float draft_q[kDraftCount]{};            // (design A13's calibration input)
+    int draft_n = 0;                         // drafts written: 7 (DFlash 2) or the DSpark confidence cut (<= 15)
+    int32_t draft[kDraftMax]{};              // slot's new position, d_1.., and the walk's share q_j of each
+    float draft_q[kDraftMax]{};              // (design A13's calibration input; DSpark: the confidence c_j)
     int32_t alt[kDraftAlt]{};                // drafted: the selector's 2nd and 3rd candidate for d_1, then the walk
     float alt_q[kDraftAlt]{};                // from the 2nd (d_2'..d_7'), with their shares (src/kern/draft README)
+    bool has_alt = false;                    // drafted with the DFlash 2 alternatives above (never for DSpark)
 };
 
 // The sampled drafts of a slot's last WindowIn::spec kSpecDraw block (tests; src/kern/draft DraftQ): the anchor
@@ -327,6 +333,7 @@ public:
     bool prompt(int slot, std::span<const int32_t> tokens, const std::function<bool(int)>& progress, std::string* error,
                 int nv4 = -1);
     bool has_drafter() const;
+    bool dspark_drafter() const;   // the drafter is DSpark for MiniCPM (docs/minicpm/05), not DFlash 2
     int leaf_capacity() const;   // leaves (draft tree) one window may hold in all slots together; 0 = no tree
     int prompt_chunk() const;   // 0: no chunk path
     unsigned stage2() const;    // the stage-2 groups in effect (kStage*; unsupported requests are dropped)
@@ -417,14 +424,16 @@ public:
 
     // Tests (CoreOptions::test_hooks): one saved copy per slot of its GDN state, TAIL, position and last two ids, put
     // back by restore_state (KV cells and ring rows are position-addressed and need no copy, A11).
-    bool save_state(int slot, std::string* error);
-    bool restore_state(int slot, std::string* error);
+    bool save_state(int slot, std::string* error);    bool restore_state(int slot, std::string* error);
     bool fingerprint(int slot, Fingerprint* out, std::string* error);
     // Fingerprint of logits row `row` of the last window with logits.
     bool logits_hash(int row, uint64_t* out, std::string* error);
     // The slot's sampled drafts and their q rows (speculative sampling, WindowIn::spec).
     bool draft_q(int slot, DraftQView* out, std::string* error);
 
+    // MiniCPM tests (CoreOptions::debug): row 0 of the last window's residual stream after every layer
+    // ([40][2048] floats, what the M1 test prints as per-layer RMS). Null mc_tap (opened without debug): an error.
+    bool minicpm_residuals(std::vector<float>& out, std::string* error) const;
     // ref_match: one pass through the debug graph; `force` = [40][8] experts in rank order or null (free routing).
     bool step_debug(int slot, int token, const int* force, StepResult* out, DebugResult* dbg, std::string* error);
 

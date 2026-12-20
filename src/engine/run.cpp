@@ -131,7 +131,9 @@ int main(int argc, char** argv) {
     const model::ModelPaths mp = model::find_models(mf, exe_dir());
     o.model_dir = mp.model_dir, o.drafter_dir = mp.drafter_dir, o.w4_file = mp.w4_file;
     if (o.verbose) std::printf("model files: %s\n", model::describe_models(mp).c_str());
-    if (const std::string missing = model::missing_model_file(mp, true, o.drafter); !missing.empty()) {
+    if (const std::string missing =
+            model::missing_model_file(mp, true, o.drafter, model::is_minicpm_model(mp.model_dir));
+        !missing.empty()) {
         std::printf("ERROR: %s", missing.c_str());
         return 1;
     }

@@ -10,3 +10,4 @@ add_library(fp4_text STATIC
     hash.h
     unicode_tables.inc
 )
+target_link_libraries(fp4_text PRIVATE fp4_json)

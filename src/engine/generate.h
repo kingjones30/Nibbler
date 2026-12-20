@@ -47,6 +47,14 @@ struct GenConfig {
                                         // (output independent of drafting), 1 speculative sampling ("rs": drafts drawn
                                         // from the drafter's q); -1: from NIBBLER_SPEC (match, rs), else 0. The server (engine.cpp) sets 1.
                                         // Greedy requests are the same in both
+    // DSpark only (docs/minicpm/05 section 3; ignored unless the core's drafter is DSpark): how many of the
+    // block's 15 drafts a round offers. dspark_fixed > 0: exactly that many (a measurement form). 0: adaptive
+    // confidence-scheduled verification: the longest prefix whose expected tokens per ms (prefix survival
+    // prod c_j against the measured round cost) beats a plain one-row round, at most dspark_cap drafts.
+    int dspark_fixed = 0;
+    int dspark_cap = 15;   // measured best on the engine test (docs/minicpm/05 section 3): fixed 15 beat
+                           // fixed 5 at short context; the adaptive E/T rule and its latch cut it where rows
+                           // cost more (long context), never below the plain round's rate
 };
 
 // Where a round's drafts came from.
@@ -129,12 +137,15 @@ private:
     bool rs_ = false;                   // speculative sampling for this request (GenConfig::spec, sampled, DFlash)
     bool dflash_ = false;               // cfg.dflash and the core has the drafter
     bool have_drafts_ = false;          // drafts_ belong to the current anchor and position
-    int32_t drafts_[kDraftCount]{};
-    float drafts_q_[kDraftCount]{};
+    int drafts_n_ = 0;                  // how many of drafts_ are live (7 DFlash 2, <= 15 DSpark)
+    int32_t drafts_[kDraftMax]{};
+    float drafts_q_[kDraftMax]{};
     int stat_dstar_ = -1;               // NIBBLER_TRIM_STATS: the rule's own draft count (all drafts are offered)
     int32_t alt_[kDraftAlt]{};          // the first draft's alternatives (WindowOut::alt) for the same anchor
     float alt_q_[kDraftAlt]{};
     bool have_alt_ = false;
+    bool dspark_off_ = false;           // DSpark adaptive: the confidence rule lost 3 judgements in a row; the
+    int dspark_misses_ = 0;             // drafter stays off for the rest of this request (never slower than off)
     int32_t anchor_ = 0;
     int generated_ = 0, rounds_ = 0;
     int by_source_[3]{};

@@ -1113,6 +1113,12 @@ json::Value ApiServer::Impl::arrange_tools(const json::Value& root, std::vector<
     return json::Value::object(members);
 }
 
+bool ApiServer::Impl::encode_prompt(const json::Value& arranged, chat::Prompt& prompt, std::string* error,
+                                    const chat::EncodeOptions& options) {
+    if (minicpm) return chat::encode_minicpm(tok, arranged, prompt, error, options);
+    return encoder.encode(arranged, prompt, error, options);
+}
+
 void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     const double arrived = unix_now();
     const bool chat = api != Api::completions;
@@ -1246,7 +1252,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         }
         const json::Value arranged = vision.attach_tool_images(arrange_tools(*root, members, items), pictures);
         std::string err;
-        if (!encoder.encode(arranged, prompt, &err)) {
+        if (!encode_prompt(arranged, prompt, &err)) {
             refuse(400, "invalid_request_error", err, {}, api == Api::responses && err.starts_with("tool_choice") ? "tool_choice" : "");
             return;
         }
@@ -1410,7 +1416,7 @@ void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {
     const json::Value arranged = vision.attach_tool_images(arrange_tools(translated.root(), members, items), pictures);
     chat::Prompt prompt;
     std::string err;
-    if (!encoder.encode(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
+    if (!encode_prompt(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
     if (!prompt.media.empty() && vision.images()) {   // the pads as the model reads them (no tower run)
         MediaBatch media;
         VisionError ve;

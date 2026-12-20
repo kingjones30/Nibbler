@@ -113,7 +113,6 @@ public:
     // (an HTTP 400) in *error, if the request cannot be rendered. Views in `out` (tools, media) point into the
     // request's tree. Thread-safe: any number of threads may encode at once, each with its own Prompt.
     bool encode(const json::Value& request, Prompt& out, std::string* error, const EncodeOptions& options = {}) const;
-
     // The text that opens a call the server forces (tool_choice required or named): the parser must be fed its
     // tokens as if the model had written them. An empty name opens a call to any tool.
     static std::string forced_opening(std::string_view name);
@@ -126,5 +125,11 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+// The MiniCPM-V 4.7 text chat format, from the checkpoint's chat template (minicpm.cpp): system/user/assistant
+// turns with <think> blocks, text-only, no tools. Same Prompt contract as Encoder::encode (fixed parts special,
+// client text ordinary), so the server path is shared.
+bool encode_minicpm(const text::Tokenizer& tok, const json::Value& request, Prompt& out, std::string* error,
+                    const EncodeOptions& options = {});
 
 }  // namespace fp4::chat

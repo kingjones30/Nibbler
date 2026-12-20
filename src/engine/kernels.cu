@@ -522,4 +522,136 @@ cudaError_t hash_add(const void* p, size_t words, uint64_t salt, unsigned long l
     return cudaGetLastError();
 }
 
+// ------------------------------------------------------------------------------------------------ MiniCPM (M2)
+
+namespace {
+
+__device__ __forceinline__ float mc_bf16(uint16_t b) { return __uint_as_float(static_cast<unsigned>(b) << 16); }
+
+__global__ void mc_rmsnorm_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gain,
+                                  float* __restrict__ y, int rows, int w) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    double ss = 0;
+    for (int i = threadIdx.x; i < w; i += blockDim.x) {
+        const double v = x[(size_t)r * w + i];
+        ss += v * v;
+    }
+    __shared__ double sh[256];
+    sh[threadIdx.x] = ss;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    const double inv = 1.0 / sqrt(sh[0] / w + 1e-6);
+    for (int i = threadIdx.x; i < w; i += blockDim.x)
+        y[(size_t)r * w + i] = (float)(x[(size_t)r * w + i] * inv * (1.0 + mc_bf16(gain[i])));
+}
+
+__global__ void mc_embed_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                float* __restrict__ h, int kH, int rows) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const uint16_t* row = table + (size_t)ids[r] * kH;
+    for (int i = threadIdx.x; i < kH; i += blockDim.x) h[(size_t)r * kH + i] = mc_bf16(row[i]);
+}
+
+__global__ void mc_resadd_kernel(float* __restrict__ h, const float* __restrict__ y, size_t n) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) h[i] += y[i];
+}
+
+__global__ void mc_head_pad_kernel(float* __restrict__ logits, int rows, int vocab, int ldl) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    for (int i = threadIdx.x + vocab; i < ldl; i += blockDim.x) logits[(size_t)r * ldl + i] = -INFINITY;
+}
+
+__global__ void mc_silu_mul_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                   float* __restrict__ hs, size_t n) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float gv = g[i];
+        hs[i] = gv / (1.f + expf(-gv)) * u[i];
+    }
+}
+
+__global__ void mc_scale_add_kernel(float* __restrict__ h, const float* __restrict__ sc, const float* __restrict__ z,
+                                    int rows, int w) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const float a = 1.f / (1.f + expf(-z[r]));
+    for (int i = threadIdx.x; i < w; i += blockDim.x) h[(size_t)r * w + i] += a * sc[(size_t)r * w + i];
+}
+
+__global__ void mc_gate_mul_kernel(const float* __restrict__ o, const float* __restrict__ gate,
+                                   float* __restrict__ u, size_t n) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        u[i] = o[i] / (1.f + expf(-gate[i]));
+}
+
+}   // namespace
+
+cudaError_t mc_rmsnorm(const float* x, const uint16_t* gain, float* y, int rows, int w, cudaStream_t s, bool pdl) {
+    if (rows < 1) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_rmsnorm_kernel, dim3(rows), dim3(256), 0, s, x, gain, y, rows, w);
+    mc_rmsnorm_kernel<<<rows, 256, 0, s>>>(x, gain, y, rows, w);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_embed(const uint16_t* table, const int32_t* ids, float* h, int kH, int rows, cudaStream_t s, bool pdl) {
+    if (rows < 1) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_embed_kernel, dim3(rows), dim3(256), 0, s, table, ids, h, kH, rows);
+    mc_embed_kernel<<<rows, 256, 0, s>>>(table, ids, h, kH, rows);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_resadd(float* h, const float* y, size_t n, cudaStream_t s, bool pdl) {
+    if (!n) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_resadd_kernel, dim3((n + 255) / 256), dim3(256), 0, s, h, y, n);
+    mc_resadd_kernel<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(h, y, n);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_head_pad(float* logits, int rows, int vocab, int ldl, cudaStream_t s, bool pdl) {
+    if (rows < 1 || vocab >= ldl) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_head_pad_kernel, dim3(rows), dim3(256), 0, s, logits, rows, vocab, ldl);
+    mc_head_pad_kernel<<<rows, 256, 0, s>>>(logits, rows, vocab, ldl);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_silu_mul(const float* g, const float* u, float* hs, size_t n, cudaStream_t s, bool pdl) {
+    if (!n) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_silu_mul_kernel, dim3((n + 255) / 256), dim3(256), 0, s, g, u, hs, n);
+    mc_silu_mul_kernel<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(g, u, hs, n);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_scale_add(float* h, const float* sc, const float* z, int rows, int w, cudaStream_t s, bool pdl) {
+    if (rows < 1) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_scale_add_kernel, dim3(rows), dim3(256), 0, s, h, sc, z, rows, w);
+    mc_scale_add_kernel<<<rows, 256, 0, s>>>(h, sc, z, rows, w);
+    return cudaGetLastError();
+}
+
+cudaError_t mc_gate_mul(const float* o, const float* gate, float* u, size_t n, cudaStream_t s, bool pdl) {
+    if (!n) return cudaSuccess;
+    if (pdl) return gpu::launch_pdl(mc_gate_mul_kernel, dim3((n + 255) / 256), dim3(256), 0, s, o, gate, u, n);
+    mc_gate_mul_kernel<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(o, gate, u, n);
+    return cudaGetLastError();
+}
+
 }  // namespace fp4::engine

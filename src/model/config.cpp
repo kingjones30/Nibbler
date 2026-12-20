@@ -136,13 +136,43 @@ Result<DrafterConfig> load_drafter_config(const std::filesystem::path& config_js
     c.rms_eps = r.d("rms_norm_eps");
     const json::Value& dc = doc.root()["dflash_config"];
     Reader q{dc, "dflash_config", {}};
-    c.block_size = q.i("block_size");
-    c.mask_token = q.i("mask_token_id");
-    c.selector_rank = q.i("selector_rank");
-    c.selector_top_k = q.i("selector_top_k");
-    c.conv_kernel = q.i("conv_kernel_size");
-    if (!r.missing.empty() || !q.missing.empty())
-        return fail("{}: missing or not numbers:{}{}", config_json.string(), r.missing, q.missing);
+    // DSpark (docs/minicpm/05): its own architecture tag and projector; block_size and the Markov/confidence
+    // fields sit at the top level or in dflash_config, and there is no selector or convolution.
+    {
+        const json::Value* arch = doc.root().find("architectures");
+        const std::string a0 =
+            arch && !arch->items().empty() ? std::string(arch->items()[0].as_string()) : std::string();
+        const json::Value* proj = dc.find("projector_type");
+        c.dspark = a0 == "Qwen3DSparkModel" || (proj && proj->as_string() == "dspark");
+    }
+    if (c.dspark) {
+        if (const json::Value* v = doc.root().find("block_size"); v && v->is_int64())
+            c.block_size = static_cast<int>(v->as_int64());
+        else
+            c.block_size = q.i("block_size");
+        c.mask_token = q.i("mask_token_id");
+        if (const json::Value* v = doc.root().find("markov_rank"); v && v->is_int64())
+            c.markov_rank = static_cast<int>(v->as_int64());
+        auto on = [&](const char* key) {
+            const json::Value* v = dc.find(key);
+            if (!v) v = doc.root().find(key);
+            return v && v->is_bool() && v->as_bool();
+        };
+        c.confidence = on("enable_confidence_head");
+        c.confidence_markov = on("confidence_head_with_markov");
+        if (!r.missing.empty()) return fail("{}: missing or not numbers:{}", config_json.string(), r.missing);
+        if (c.block_size <= 0 || c.markov_rank <= 0)
+            return fail("{}: DSpark block_size {} and markov_rank {} must be positive", config_json.string(),
+                        c.block_size, c.markov_rank);
+    } else {
+        c.block_size = q.i("block_size");
+        c.mask_token = q.i("mask_token_id");
+        c.selector_rank = q.i("selector_rank");
+        c.selector_top_k = q.i("selector_top_k");
+        c.conv_kernel = q.i("conv_kernel_size");
+        if (!r.missing.empty() || !q.missing.empty())
+            return fail("{}: missing or not numbers:{}{}", config_json.string(), r.missing, q.missing);
+    }
     for (const json::Value& v : dc["target_layer_ids"].items()) c.target_layers.push_back(static_cast<int>(v.as_int64()));
     if (c.target_layers.empty()) return fail("{}: no dflash_config.target_layer_ids", config_json.string());
     return c;

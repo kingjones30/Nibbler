@@ -93,13 +93,17 @@ struct TextConfig {
 };
 Result<TextConfig> load_text_config(const std::filesystem::path& config_json);
 
-// The DFlash 2 drafter's config.json (docs/spec/08).
+// The DFlash 2 drafter's config.json (docs/spec/08); DSpark (docs/minicpm/05) shares the shape and adds its fields.
 struct DrafterConfig {
     int hidden = 0, layers = 0, intermediate = 0, vocab = 0;
     int heads = 0, kv_heads = 0, head_dim = 0;
     int block_size = 0, mask_token = 0, selector_rank = 0, selector_top_k = 0, conv_kernel = 0;
     double rms_eps = 0;
     std::vector<int> target_layers;      // dflash_config.target_layer_ids
+    // DSpark only (docs/minicpm/05): kind, the Markov head's rank and the confidence head.
+    bool dspark = false;
+    int markov_rank = 0;
+    bool confidence = false, confidence_markov = false;
 };
 Result<DrafterConfig> load_drafter_config(const std::filesystem::path& config_json);
 

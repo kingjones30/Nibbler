@@ -47,6 +47,9 @@ public:
     TokenId base_tokens() const { return base_tokens_; }    // 248044: ids 0 .. 248043 are byte strings
     TokenId vocab_size() const { return vocab_size_; }      // 248320: ids 248044 .. 248319 are special
     std::size_t max_token_bytes() const { return max_len_; }
+    // True when the vocabulary came from the checkpoint's tokenizer.json (MiniCPM's Qwen2 BPE) instead of
+    // tiktoken.model (Qwen4). The encode/decode machinery is shared; only the file format differs.
+    bool minicpm() const noexcept { return minicpm_; }
 
 private:
     struct Slot {
@@ -61,6 +64,8 @@ private:
     void merge_short(const std::uint8_t* p, std::size_t n, std::vector<TokenId>& out) const;
     void merge_long(const std::uint8_t* p, std::size_t n, std::vector<TokenId>& out) const;
     void encode_specials(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const;
+    // tokenizer.json (MiniCPM's Qwen2 BPE) instead of tiktoken.model (Qwen4); sets minicpm_.
+    bool load_tokenizer_json(const std::string& dir, std::string* error);
 
     std::vector<char> blob_;               // bytes of every token, by id (special tokens: their text)
     std::vector<std::uint32_t> offset_;    // vocab_size_ + 1 offsets into blob_
@@ -71,6 +76,7 @@ private:
     TokenId base_tokens_ = 0, vocab_size_ = 0;
     std::size_t max_len_ = 0;              // longest base token in bytes
     std::size_t special_min_ = 0, special_max_ = 0;  // shortest and longest special-token text
+    bool minicpm_ = false;                 // tokenizer.json (MiniCPM) instead of tiktoken.model (Qwen4)
 };
 
 // Turns a stream of token ids into UTF-8 text pieces: holds back the bytes of a character that is not complete yet,

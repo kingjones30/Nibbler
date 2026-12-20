@@ -34,6 +34,10 @@ inline std::string dev_path(const char* sub, const char* old) {
 }
 inline std::string dev_model_dir() { return dev_path("qwen4-nvfp4", kDevModelDir); }
 inline std::string dev_drafter_dir() { return dev_path("dflash2", kDevDrafterDir); }
+// The DSpark drafter for MiniCPM (docs/minicpm/05): the `dspark` folder of the models root.
+inline std::string dev_dspark_dir() {
+    return dev_path("dspark", "");
+}
 inline std::string dev_w4_file() { return dev_path("w4/dense-nvfp4.safetensors", kDevW4File); }
 inline bool dev_from_env() { return dev_model_dir() != kDevModelDir; }
 

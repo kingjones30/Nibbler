@@ -2,6 +2,7 @@
 # the model's reply (reasoning, answer and tool calls, token by token). Standard library only.
 add_library(fp4_chat STATIC
     encoder.cpp
+    minicpm.cpp
     parser.cpp
     schema.cpp
     media.cpp

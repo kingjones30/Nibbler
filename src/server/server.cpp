@@ -151,6 +151,7 @@ void send_error(net::Response& res, int status, std::string_view type, std::stri
 ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, TowerBackend* tower)
     : cfg(c), engine(e), tok(t), encoder(t, encoder_options(c)), metrics(unix_now()), vision(c.vision, tower),
       since(unix_now()), http(net_config(c)) {
+    minicpm = t.minicpm();
     n_ctx = engine.status().n_ctx;
     // The server's own names for the Host check: the listen address, the loopback names, this PC's name (and its
     // mDNS name); host.docker.internal when containers can reach it (bound beyond loopback).
@@ -308,7 +309,8 @@ void ApiServer::Impl::props(net::Response& res) {
     j.obj().key("default_generation_settings").obj().kv_int("n_ctx", n_ctx).key("params").obj();
     j.kv_num("temperature", 1.0).kv_num("top_p", 0.95).kv_int("top_k", 20).kv_int("n_predict", -1).end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
-    j.kv("chat_template", "qwen4 encoder (src/chat, from encoding_qwen4.py)");
+    j.kv("chat_template", minicpm ? "minicpm chat template (src/chat/minicpm.cpp, from chat_template.jinja)"
+                                  : "qwen4 encoder (src/chat, from encoding_qwen4.py)");
     j.key("modalities").obj().kv_bool("vision", vision.images()).kv_bool("video", vision.video()).end_obj();
     j.kv_bool("models_autoload", false).kv_bool("is_sleeping", false);
     j.key("chat_template_caps").obj().kv_bool("supports_tool_calls", true).kv_bool("supports_parallel_tool_calls", true);
@@ -479,7 +481,7 @@ void ApiServer::Impl::apply_template(net::Request& req, net::Response& res) {
     JsonStore pictures;
     // the order of the tools and the tool results' pictures as the generating routes render them
     const json::Value arranged = vision.attach_tool_images(arrange_tools(*root, members, items), pictures);
-    if (!encoder.encode(arranged, prompt, &err, {.want_text = true})) return send_error(res, 400, "invalid_request_error", err);
+    if (!encode_prompt(arranged, prompt, &err, {.want_text = true})) return send_error(res, 400, "invalid_request_error", err);
     std::string s;
     JsonOut(s).obj().kv("prompt", prompt.text).kv_int("token_count", static_cast<int64_t>(prompt.ids.size())).end_obj();
     send_json(res, 200, s);

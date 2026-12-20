@@ -36,6 +36,7 @@ struct ApiServer::Impl {
     Engine& engine;
     const text::Tokenizer& tok;
     chat::Encoder encoder;
+    bool minicpm = false;   // MiniCPM-V 4.7 text (tokenizer.json): chat::encode_minicpm instead of encoder
     Monitor monitor;
     Metrics metrics;
     ToolOrder tool_order;
@@ -59,6 +60,9 @@ struct ApiServer::Impl {
     // generate.cpp
     void generate(net::Request& req, net::Response& res, Api api);
     void count_tokens(net::Request& req, net::Response& res);
+    // The chat prompt: chat::Encoder for Qwen4, chat::encode_minicpm for MiniCPM-V 4.7 text.
+    bool encode_prompt(const json::Value& arranged, chat::Prompt& prompt, std::string* error,
+                       const chat::EncodeOptions& options = {});
     // The request's tools in Basalt's stable order: `root` itself, or a copy whose "tools" is reordered (its members
     // and items live in the two vectors).
     json::Value arrange_tools(const json::Value& root, std::vector<json::Member>& members, std::vector<json::Value>& items);

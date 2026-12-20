@@ -174,4 +174,24 @@ cudaError_t hash_add(const void* p, size_t words, uint64_t salt, unsigned long l
 cudaError_t hash_ring(const uint16_t* kv, const int32_t* tag, int ring, int lo, int hi, unsigned long long* acc,
                       cudaStream_t s);
 
+// ------------------------------------------------------------------------------------------------ MiniCPM (M2)
+// Plain-residual dataflow elementwise steps (docs/minicpm/02), PDL kernels for the engine's graphs. The math matches
+// tests/minicpm/mc_kernels (whose M1 numbers proved it); these live here so Core, not the test, owns them.
+// y[r][w] = x[r][w] / sqrt(mean(x[r]^2) + 1e-6) * (1 + gain[i]) (gain BF16). Double accumulation.
+cudaError_t mc_rmsnorm(const float* x, const uint16_t* gain, float* y, int rows, int w, cudaStream_t s,
+                       bool pdl = true);
+// h[r] = f32(embed_table[ids[r]]) (ids < vocab; embed_table [vocab][kH] BF16).
+cudaError_t mc_embed(const uint16_t* table, const int32_t* ids, float* h, int kH, int rows, cudaStream_t s,
+                     bool pdl = true);
+// h += y (n elements).
+cudaError_t mc_resadd(float* h, const float* y, size_t n, cudaStream_t s, bool pdl = true);
+// logits[row][vocab..ldl) = -inf (the MiniCPM head's padded tail: kern::head_select runs at kVocab width).
+cudaError_t mc_head_pad(float* logits, int rows, int vocab, int ldl, cudaStream_t s, bool pdl = true);
+// hs = silu(g) * u (n elements).
+cudaError_t mc_silu_mul(const float* g, const float* u, float* hs, size_t n, cudaStream_t s, bool pdl = true);
+// h[row] += sigmoid(z[row]) * s (rows x w, one scalar gate per row).
+cudaError_t mc_scale_add(float* h, const float* sc, const float* z, int rows, int w, cudaStream_t s, bool pdl = true);
+// u = o * sigmoid(gate) (n elements).
+cudaError_t mc_gate_mul(const float* o, const float* gate, float* u, size_t n, cudaStream_t s, bool pdl = true);
+
 }  // namespace fp4::engine

@@ -27,6 +27,7 @@
 #include "src/gpu/kernels.h"
 #include "src/gpu/stream.h"
 #include "src/kern/draft/draft.h"
+#include "src/kern/draft/dspark.h"
 #include "src/kern/gdn/gdn.h"
 #include "src/kern/hc/hc.h"
 #include "src/kern/head/head.h"
@@ -35,6 +36,7 @@
 #include "src/kern/ple/ple.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/prod.h"
+#include "src/kern/qsa/dense.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/loader.h"
 
@@ -73,6 +75,22 @@ static_assert(kern::kDraftAlt == kDraftAlt);
 
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+// NIBBLER_TRACE=1: Core::open prints a line at the start of every start-up phase (unbuffered, flushed), so a crash
+// names its phase. Off by default (no output change).
+bool trace_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_TRACE");
+        return e && std::string_view(e) == "1";
+    }();
+    return on;
+}
+void trace_phase(const char* phase) {
+    if (!trace_on()) return;
+    std::fprintf(stderr, "nibbler trace: %s\n", phase);
+    std::fflush(stderr);
+}
+void trace_phase(const std::string& phase) { trace_phase(phase.c_str()); }
 
 std::string lname(int l, std::string_view rest) { return std::format("model.language_model.layers.{}.{}", l, rest); }
 
@@ -174,6 +192,7 @@ struct GdnLayer {
     kern::K8Matrix in8{}, out8{};
     kern::ProdMatrix in;                      // fused [a; b; qkv; z]
     kern::ProdMatrix a, b, qkv, z;            // when the four are not contiguous
+    kern::K8Matrix a8{}, b8{}, qkv8{}, z8{};   // MiniCPM only: K8 forms of the four separate in_proj parts
     kern::ProdMatrix out;
     gdn::Layer L{};
     gdn::Layer Lc{};                          // the prompt chunk form (gdn::chunk)
@@ -327,6 +346,7 @@ struct Core::Impl {
     // index into hess (-1: not captured) of layer l's input (0), output-projection input (1), shared expert input (2)
     // and shared expert down input hs (3)
     int hess_at[kLayers][4];
+    int mc_hess_head = -1;   // MiniCPM only: index of the lm_head input Hessian (layer kLayers, "head_in")
     Result<void> hess_init();
     bool null_weight = false;
     kern::Head2 head2m{};                     // stage 2 (kStageHead): lm_head as two int16 planes + this table
@@ -349,6 +369,39 @@ struct Core::Impl {
     ple::Mix ple_mix{};
     const void* lm_head = nullptr;
     const uint16_t* embed = nullptr;
+    // MiniCPM-V 4.7 text (docs/minicpm): plain residual dataflow, dense causal attention, NVFP4 shared experts.
+    bool minicpm = false;
+    int vocab_ = kVocab;                      // runtime vocab (kVocabMc for MiniCPM)
+    int mc_cap = 0;                           // rows the mc_* buffers hold (chunk_cap, or kMaxWindow)
+    float *mc_h = nullptr, *mc_x = nullptr;   // [cap][2048] residual stream, normed input
+    float *mc_q = nullptr, *mc_gate = nullptr, *mc_r = nullptr;   // [cap][4096] rot. queries, gates, block output
+    float *mc_g = nullptr, *mc_u = nullptr, *mc_hs = nullptr;     // [cap][512] shared expert rows
+    float *mc_sd = nullptr, *mc_y = nullptr;  // [cap][2048] shared down output, MoE output
+    uint16_t* mc_x16 = nullptr;               // [cap][4096] x16 scratch of the chunk products (prod_rows tiles)
+    float *mc_zv = nullptr;                   // [cap] shared gate scalars
+    int *mc_pos = nullptr, *mc_state = nullptr;   // [cap] dense attention row positions/states
+    float *mc_part = nullptr, *mc_part_ml = nullptr;   // flash-decoding partials (window rows, dense.h)
+    uint16_t* mc_w16 = nullptr;   // [kMaxWindow][4096] f16(bf16(x)) rows of the W4 window products
+    double* mc_inv = nullptr;                 // 32 rotary frequencies
+    const void* mc_zero_gu = nullptr;         // [1024][2048] BF16 zeros (moe's shared path adds exactly 0)
+    const void* mc_zero_dn = nullptr;         // [2048][512] BF16 zeros
+    const uint16_t* mc_inln[kLayers]{};       // input_layernorm per layer
+    const uint16_t* mc_postln[kLayers]{};     // post_attention_layernorm per layer
+    const uint16_t* mc_finln = nullptr;       // final norm
+    float* mc_tap = nullptr;                  // [kLayers][kH] row-0 residual per layer (minicpm debug, opt.debug)
+    kern::ProdMatrix mc_head{};               // lm_head as M=vocab_ BF16
+    kern::K8Matrix mc_head8{};                // MiniCPM only: K8 form of lm_head (converted in place)
+    bool mc_w4 = false;   // MiniCPM only: a calibrated dense_w4 side file is open (w4_index / w4_fp)
+    bool mc_k8f = false;   // MiniCPM only: a calibrated int8 (K8) side file is open (w4_index / w4_fp too)
+    bool mc_k8_attn_skip = false;   // MiniCPM only: NIBBLER_MC_K8_SKIP left the attention matrices BF16
+    std::string mc_k8_name;   // MiniCPM only: tensor being converted from the int8 side file (convert)
+    bool mc_k8_gdn = false, mc_k8_head = false;   // MiniCPM only: K8 groups in effect (NIBBLER_MC_K8)
+    bool mc_k8_gab = false, mc_k8_gqkvz = false, mc_k8_gout = false;   // MiniCPM only: GDN K8 sub-parts
+    kern::ProdMatrix mc_sh_gu[kLayers]{}, mc_sh_up[kLayers]{}, mc_sh_dn[kLayers]{};   // shared NVFP4
+    struct McAttn {
+        dense::Layer w, c;   // window form (q/k/v buffers) and chunk form (cproj)
+    };
+    McAttn mc_attn[kLayers]{};
 
     // row buffers, [kRows][..] each
     float *R = nullptr, *X = nullptr, *Y = nullptr, *Wv = nullptr;
@@ -397,8 +450,14 @@ struct Core::Impl {
     };
     std::vector<Saved> saved;
 
-    // DFlash 2 (design section 7)
+    // DFlash 2 (design section 7); DSpark for MiniCPM (docs/minicpm/05) shares the rings, taps and accept.
     bool drafter = false;
+    bool dspark = false;                      // drafter_dir holds a DSpark checkpoint (MiniCPM only)
+    kern::DsModel dsmodel{};
+    void* ds_scratch = nullptr;
+    int32_t* ds_count_host = nullptr;         // mapped [kWS]: the DSpark confidence cut per drafted slot
+    int32_t* ds_count_dev = nullptr;
+    size_t ring_kv_bytes() const { return dspark ? kern::kDsRingKvBytes : kern::kDraftRingKvBytes; }
     kern::DraftModel dmodel{};
     kern::DraftRings rings{};
     void* draft_scratch = nullptr;
@@ -572,11 +631,11 @@ struct Core::Impl {
     void read_row(int row, StepResult* out) const;
     // Tests: the slot's drafter ring (cells and tags) to (save) or from its snapshot.
     Result<void> copy_ring(int s, bool save) {
-        uint8_t* kv = reinterpret_cast<uint8_t*>(rings.kv) + static_cast<size_t>(s) * kern::kDraftRingKvBytes;
+        uint8_t* kv = reinterpret_cast<uint8_t*>(rings.kv) + static_cast<size_t>(s) * ring_kv_bytes();
         uint8_t* tg = reinterpret_cast<uint8_t*>(rings.tag) + static_cast<size_t>(s) * kern::kDraftRingTagBytes;
-        uint8_t* sk = snap_ring + static_cast<size_t>(s) * (kern::kDraftRingKvBytes + kern::kDraftRingTagBytes);
-        uint8_t* st = sk + kern::kDraftRingKvBytes;
-        FP4_CUDA(cudaMemcpyAsync(save ? sk : kv, save ? kv : sk, kern::kDraftRingKvBytes, cudaMemcpyDeviceToDevice, stream.get()));
+        uint8_t* sk = snap_ring + static_cast<size_t>(s) * (ring_kv_bytes() + kern::kDraftRingTagBytes);
+        uint8_t* st = sk + ring_kv_bytes();
+        FP4_CUDA(cudaMemcpyAsync(save ? sk : kv, save ? kv : sk, ring_kv_bytes(), cudaMemcpyDeviceToDevice, stream.get()));
         FP4_CUDA(cudaMemcpyAsync(save ? st : tg, save ? tg : st, kern::kDraftRingTagBytes, cudaMemcpyDeviceToDevice, stream.get()));
         return {};
     }
@@ -586,6 +645,7 @@ struct Core::Impl {
 
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
+    trace_phase("gpu start");
     auto d = gpu::start();
     if (!d) return std::unexpected(d.error());
     dev = *d;
@@ -661,8 +721,124 @@ Result<void> Core::Impl::init() {
         moe_yfmt = (stage2g & kStageMoeY) && !gate_stage1 ? kern::kMoeYf16 : kern::kMoeYf32;
     }
     if (opt.score && !chunk_cap) return fail("score mode needs the prompt chunk path (prompt_chunk > 0)");
+    trace_phase("plan");
     auto plan = load::make_plan(lo);
     if (!plan) return fail_with("plan", plan.error());
+    minicpm = plan->config.kind == model::Kind::minicpm;
+    if (minicpm && chunk_cap > 4096) {   // an 8192-row MiniCPM chunk (dense attention) can pass the 5 s done-word wait
+        chunk_cap = 4096;
+        chunk_graphs = 0;
+        while (kChunkBuckets[chunk_graphs] < chunk_cap) ++chunk_graphs;
+        ++chunk_graphs;
+    }
+    vocab_ = plan->config.vocab;
+    mc_cap = chunk_cap ? chunk_cap : kMaxWindow;
+    if (minicpm && opt.max_context > dense::kDenseCells)
+        return fail("MiniCPM serves a context of at most {} (dense attention), not {}", dense::kDenseCells,
+                    opt.max_context);
+    // DSpark (docs/minicpm/05): a MiniCPM drafter is DSpark, never DFlash 2, and the other way round.
+    dspark = drafter && plan->drafter_config.dspark;
+    if (dspark && !minicpm) return fail("the DSpark drafter serves the MiniCPM model only");
+    if (drafter && minicpm && !plan->drafter_config.dspark)
+        return fail("the MiniCPM drafter must be a DSpark checkpoint (Qwen3DSparkModel)");
+    if (dspark) {   // one DSpark block per round (the first drafted slot); no tiers, no sampled walk
+        have_multi = false;
+        draft_tiers = 1;
+    }
+    if (minicpm) {   // MiniCPM (docs/minicpm/04 "Decode speed"): stage 1 (exact BF16 + NVFP4 experts) by
+                     // default. The dense matrices (GDN in/out, attention q/k/v/o, lm_head) can be converted
+                     // to K8 in place (int8 rows, one f32 scale per row, k8.h; half the weight bytes, the same
+                     // K8 arithmetic in windows and chunks), but measured on the engine test every big K8 group
+                     // alone moves the top-10 log-probs past the 0.05 bound (gdn_qkvz 0.096, gdn_out 0.152,
+                     // attn_qk 0.090, attn_o 0.050, head 0.052; only the tiny gdn_ab and attn_v pass), so K8 is
+                     // a measurement knob, not the default: NIBBLER_MC_K8 lists the parts to convert (gdn_ab,
+                     // gdn_qkvz, gdn_out, attn_q, attn_k, attn_v, attn_o, head; gdn / attn select their whole
+                     // group). The 8-bit activation forms (dense_a8), dense_w4, head2, moe_y and kv8 stay off,
+                     // as do the draft tree and the head screen. Set here: the plan above decides the kind.
+        leaf_cap = 0;   // no draft tree without the PLE ring (fill() refuses leaves past this cap)
+        stage2g = 0;
+        if (const char* e = std::getenv("NIBBLER_MC_K8"); e && *e) {
+            const std::string list = std::string(",") + e + ",";
+            auto has = [&](const char* t) { return list.find(std::string(",") + t + ",") != std::string::npos; };
+            mc_k8_gab = has("gdn_ab") || has("gdn");
+            mc_k8_gqkvz = has("gdn_qkvz") || has("gdn");
+            mc_k8_gout = has("gdn_out") || has("gdn");
+            mc_k8_gdn = mc_k8_gab || mc_k8_gqkvz || mc_k8_gout;
+            mc_k8_head = has("head");
+            stage2g = (mc_k8_gdn ? kStageGdn : 0u) | (has("attn_q") || has("attn") ? kStageAttnQ : 0u) |
+                      (has("attn_k") || has("attn") ? kStageAttnK : 0u) |
+                      (has("attn_v") || has("attn") ? kStageAttnV : 0u) |
+                      (has("attn_o") || has("attn") ? kStageAttnO : 0u);
+        }
+        a8 = false;
+        w4 = false;
+        moe_yfmt = kern::kMoeYf32;   // stage 1 layers keep y in f32; the prompt scratch must not be sized f16
+                                      // (moe_prompt refuses f32 layers on an f16 scratch)
+        // Calibrated int8 (K8) side file for MiniCPM (tools/w4cal --grid int8: GPTQ codes in K8 fragment
+        // order + F32 row scales): NIBBLER_MC_K8_FILE=<path> or, by default,
+        // <model_dir>\w4\dense-int8.safetensors when it exists. With it, every dense matrix converts from
+        // the file in convert_stage2 (the convert lambda's mc_k8f branch) instead of by RTN, and the W4
+        // file below is not opened. The file's own directory is indexed, as for the W4 file.
+        {
+            std::filesystem::path p;
+            if (const char* e = std::getenv("NIBBLER_MC_K8_FILE"); e && *e) p = e;
+            else p = std::filesystem::path(opt.model_dir) / "w4" / "dense-int8.safetensors";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                auto idx = model::TensorIndex::open(p.parent_path());
+                if (!idx) return fail("MiniCPM int8 side file {}: {}", p.string(), idx.error().message);
+                w4_index = std::make_unique<model::TensorIndex>(std::move(*idx));
+                w4_fp = _wfopen(p.c_str(), L"rb");
+                if (!w4_fp) return fail("MiniCPM int8 side file {} cannot be opened", p.string());
+                mc_k8f = true;
+                mc_k8_gab = mc_k8_gqkvz = mc_k8_gout = mc_k8_gdn = mc_k8_head = true;
+                stage2g = kStageGdn;   // marker only: the conversions run in the MiniCPM blocks (attn too)
+                if (const char* sk = std::getenv("NIBBLER_MC_K8_SKIP"); sk && *sk) {   // measurement: groups
+                                                                                        // left BF16
+                    const std::string list = std::string(",") + sk + ",";
+                    auto has = [&](const char* t) {
+                        return list.find(std::string(",") + t + ",") != std::string::npos;
+                    };
+                    if (has("gdn_ab")) mc_k8_gab = false;
+                    if (has("gdn_qkvz")) mc_k8_gqkvz = false;
+                    if (has("gdn_out")) mc_k8_gout = false;
+                    if (has("gdn")) mc_k8_gab = mc_k8_gqkvz = mc_k8_gout = false;
+                    if (has("head")) mc_k8_head = false;
+                    mc_k8_gdn = mc_k8_gab || mc_k8_gqkvz || mc_k8_gout;
+                    mc_k8_attn_skip = has("attn");
+                }
+                w4_note = std::format("dense int8 (MiniCPM, GPTQ): side file {}\n", p.string());
+                std::fputs(w4_note.c_str(), stderr);
+            } else if (std::getenv("NIBBLER_MC_K8_FILE")) {
+                return fail("NIBBLER_MC_K8_FILE: {} not found", p.string());
+            }
+        }
+        // Calibrated dense_w4 for MiniCPM (docs/minicpm/04 "Decode speed"): the side file of
+        // tools/w4cal (GPTQ over the checkpoint's dense matrices), NIBBLER_MC_W4_FILE=<path> or, by
+        // default, <model_dir>\w4\dense-nvfp4.safetensors when it exists. Its dense matrices are
+        // converted in place in convert_stage2 (convert_w4 / w4_side, as Qwen4's); without a file the
+        // matrices stay exact BF16. The file's own directory is indexed, so its names cannot collide
+        // with the checkpoint's.
+        if (!mc_k8f) {
+            std::filesystem::path p;
+            if (const char* e = std::getenv("NIBBLER_MC_W4_FILE"); e && *e) p = e;
+            else p = std::filesystem::path(opt.model_dir) / "w4" / "dense-nvfp4.safetensors";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                auto idx = model::TensorIndex::open(p.parent_path());
+                if (!idx) return fail("MiniCPM dense_w4 side file {}: {}", p.string(), idx.error().message);
+                w4_index = std::make_unique<model::TensorIndex>(std::move(*idx));
+                w4_fp = _wfopen(p.c_str(), L"rb");
+                if (!w4_fp) return fail("MiniCPM dense_w4 side file {} cannot be opened", p.string());
+                mc_w4 = true;
+                w4_note = std::format("dense_w4 (MiniCPM): side file {}\n", p.string());
+                std::fputs(w4_note.c_str(), stderr);
+            } else if (std::getenv("NIBBLER_MC_W4_FILE")) {
+                return fail("NIBBLER_MC_W4_FILE: {} not found", p.string());
+            }
+        }
+    }
+    trace_phase("ram check");
     FP4_TRY(check_ram(*plan));
     ld_pages = opt.max_context / 256;
     ld_scores = (opt.max_context / 4 + 3) & ~3;
@@ -685,6 +861,7 @@ Result<void> Core::Impl::init() {
     FP4_CUDA(hc::setup());
     FP4_CUDA(ple::setup());
     size_t mine = 0;
+    trace_phase("layout");
     FP4_TRY(layout(true, &mine));
     const size_t weights = plan->device_bytes();
     if (kv_auto) {   // kKvAuto*: the free share above the block (with the minimum pool) and the reserve
@@ -713,6 +890,7 @@ Result<void> Core::Impl::init() {
     auto st = gpu::Stream::create(dev.priority_greatest);
     if (!st) return std::unexpected(st.error());
     stream = std::move(*st);
+    trace_phase("load");
     auto lw = load::load(std::move(*plan), *arena, stream.get());
     if (!lw) return fail_with("load", lw.error());
     w = std::move(*lw);
@@ -721,10 +899,17 @@ Result<void> Core::Impl::init() {
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
+    trace_phase("weights");
     FP4_TRY(describe_layers());
+    trace_phase("expert relayout");
     FP4_TRY(relayout());
+    trace_phase("stage-2 convert");
     FP4_TRY(convert_stage2());
-    if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
+    if (drafter) {
+        trace_phase("drafter rings");
+        if (dspark) FP4_CUDA(kern::dspark_rings_clear(rings, -1, stream.get()));
+        else FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
+    }
     auto pl = arena->verify();
     if (!pl) return std::unexpected(pl.error());
     if (!pl->ok) return fail("placement check failed:\n{}", pl->report);
@@ -733,10 +918,12 @@ Result<void> Core::Impl::init() {
     saved.resize(static_cast<size_t>(opt.slots));
     page_ref.assign(static_cast<size_t>(kv_pages), 0);
     for (int i = kv_pages - 1; i >= 0; --i) free_pages.push_back(i);
+    trace_phase("slots reset");
     for (int s = 0; s < opt.slots; ++s) FP4_TRY(do_reset(s));
     FP4_TRY(hess_init());   // before the chunk graphs, which record its accumulations
 
     // graphs (design F3): one per bucket and form, built and uploaded once
+    trace_phase("graphs: rounds");
     const auto tg = Clock::now();
     size_t nodes_body = 0, nodes_full = 0, nodes_draft = 0, nodes_chunk = 0;
     for (int b = 0; b < kBucketCount; ++b) {
@@ -762,6 +949,7 @@ Result<void> Core::Impl::init() {
             }
         }
     }
+    trace_phase("graphs: prompt chunks");
     for (int b = 0; b < chunk_graphs; ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b]); });
         if (!g) return fail_with(std::format("capturing the {}-row prompt chunk", kChunkBuckets[b]), g.error());
@@ -783,6 +971,7 @@ Result<void> Core::Impl::init() {
     }
     // prompt_k8_min: the NVFP4 chunk (and its parts) of every bucket a read shorter than k8_min can use
     chunk4_graphs = 0;
+    if (prompt_k8 && k8_min > 0 && chunk_graphs > 0) trace_phase("graphs: nvfp4 chunks");
     for (int b = 0; prompt_k8 && k8_min > 0 && b < chunk_graphs && (b == 0 || kChunkBuckets[b - 1] < k8_min); ++b) {
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], 0, kLayers, false, true); });
         if (!g) return fail_with(std::format("capturing the {}-row NVFP4 prompt chunk", kChunkBuckets[b]), g.error());
@@ -799,23 +988,28 @@ Result<void> Core::Impl::init() {
             }
         chunk4_graphs = b + 1;
     }
-    if (drafter && chunk_graphs)
+    if (drafter && chunk_graphs) {
+        trace_phase("graphs: ring commit");
         for (int j = 0; j < kRingGraphs; ++j) {
             auto g = gpu::Graph::capture(stream.get(), [&] { return record_ring(1 << j); });
             if (!g) return fail_with("capturing the ring commit", g.error());
             g_ring[j] = std::move(*g);
         }
+    }
     {
+        trace_phase("graphs: flush");
         auto g = gpu::Graph::capture(stream.get(), [&] { return record_flush(); });
         if (!g) return fail_with("capturing the GDN flush", g.error());
         g_flush = std::move(*g);
     }
     kernels_full = g_full[0].nodes();
     if (opt.debug) {
+        trace_phase("graphs: debug");
         auto g = gpu::Graph::capture(stream.get(), [&] { return record(1, true, true, kAll); });
         if (!g) return fail_with("capturing the debug pass", g.error());
         g_debug = std::move(*g);
     }
+    trace_phase("graphs: sync");
     FP4_TRY(stream.sync());
     const double graph_s = seconds_since(tg);
 
@@ -852,6 +1046,7 @@ Result<void> Core::Impl::init() {
                           have_parts ? ", chunk parts" : "", have_multi ? ", multi-slot drafter" : "");
     report += "placement:\n" + pl->report;
     report += "budget:\n" + arena->budget();
+    trace_phase("done");
     return {};
 }
 
@@ -864,7 +1059,7 @@ void Core::Impl::snap_layout() {
     snap_off_ple = o;
     o += al(static_cast<size_t>(kRingRows) * kW * 4);
     snap_off_dkv = o;
-    if (drafter) o += al(kern::kDraftRingKvBytes);
+    if (drafter) o += al(ring_kv_bytes());
     snap_off_dtag = o;
     if (drafter) o += al(kern::kDraftRingTagBytes);
     snap_bytes = o;
@@ -946,6 +1141,36 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
     ple_K = f(N * kW, "engine: row buffers");
     ple_V = f(N * kH, "engine: row buffers");
+    if (minicpm) {   // the plain-residual dataflow's buffers ([mc_cap] rows; windows use the prefix)
+        const size_t C = static_cast<size_t>(mc_cap);
+        mc_h = f(C * kH, "minicpm: residual stream");
+        mc_x = f(C * kH, "minicpm: normed input");
+        mc_q = f(C * qsa::kOut, "minicpm: rotated queries");
+        mc_gate = f(C * qsa::kOut, "minicpm: output gates");
+        mc_r = f(C * qsa::kOut, "minicpm: block output");
+        mc_g = f(C * kern::kMoeInner, "minicpm: shared gate");
+        mc_u = f(C * kern::kMoeInner, "minicpm: shared up");
+        mc_hs = f(C * kern::kMoeInner, "minicpm: shared hs");
+        mc_sd = f(C * kH, "minicpm: shared down");
+        mc_y = f(C * kH, "minicpm: MoE output");
+        // The chunk products' 16-bit scratch (prod_rows): every MiniCPM chunk matrix has K <= 4096
+        // (gdn::kValue / qsa::kOut), so one [cap][4096] buffer serves them all, one product at a time.
+        mc_x16 = static_cast<uint16_t*>(take(C * qsa::kOut * 2, "minicpm: chunk product scratch"));
+        mc_zv = f(C, "minicpm: shared gate scalars");
+        mc_pos = static_cast<int*>(take(C * 4, "minicpm: row positions"));
+        mc_state = static_cast<int*>(take(C * 4, "minicpm: row states"));
+        // Flash-decoding partials for the window layers (rows <= kMaxWindow; the chunk layers ignore them).
+        mc_part = f(static_cast<size_t>(kMaxWindow) * 2 * dense::kDecodeSplits * 8 * 256,
+                    "minicpm: decode attention partials");
+        mc_part_ml = f(static_cast<size_t>(kMaxWindow) * 2 * dense::kDecodeSplits * 8 * 2,
+                       "minicpm: decode attention partial sums");
+        mc_w16 = static_cast<uint16_t*>(take(static_cast<size_t>(kMaxWindow) * qsa::kOut * 2,
+                                             "minicpm: w4 window rows"));
+        mc_inv = static_cast<double*>(take(32 * 8, "minicpm: rotary frequencies"));
+        mc_zero_gu = take(1024ull * 2048 * 2, "minicpm: zero shared gate+up");
+        mc_zero_dn = take(2048ull * 512 * 2, "minicpm: zero shared down");
+        if (opt.debug) mc_tap = f(kLayers * kH, "minicpm: debug residuals");
+    }
     ple_work = take(ple::workspace_bytes(), "engine: scratch");
     hc_work = take(hc::workspace_bytes(), "engine: scratch");
     head_scratch = take(std::max(kern::head_scratch_bytes(), stage2g & kStageHead ? kern::head2_scratch_bytes() : size_t{0}),
@@ -958,9 +1183,14 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     force_dev = nullptr;
     if (drafter) {
         dtaps = f(N * kTapLd, "drafter: taps");
-        draft_scratch = take(kern::draft_scratch_bytes(kDraftTier[draft_tiers - 1]), "drafter: scratch");
-        draft_screen = take(kern::draft_screen_bytes(draft_vocab_env()), "drafter: head screen");
-        rings.kv = static_cast<uint16_t*>(take(static_cast<size_t>(S) * kern::kDraftRingKvBytes, "slots: drafter rings"));
+        if (dspark) {
+            ds_scratch = take(kern::dspark_scratch_bytes(1), "dspark: scratch");
+            dsmodel.scratch_slots = 1;
+        } else {
+            draft_scratch = take(kern::draft_scratch_bytes(kDraftTier[draft_tiers - 1]), "drafter: scratch");
+            draft_screen = take(kern::draft_screen_bytes(draft_vocab_env()), "drafter: head screen");
+        }
+        rings.kv = static_cast<uint16_t*>(take(static_cast<size_t>(S) * ring_kv_bytes(), "slots: drafter rings"));
         rings.tag = static_cast<int*>(take(static_cast<size_t>(S) * kern::kDraftRingTagBytes, "slots: drafter rings"));
         rings.count = S;
         ring_end = static_cast<int32_t*>(take(static_cast<size_t>(S) * 4, "drafter: ring ends"));
@@ -1007,7 +1237,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         snap_gdn = f(static_cast<size_t>(S) * 30 * gdn::kStateFloats, "test: saved states");
         snap_tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "test: saved states");
         if (drafter)
-            snap_ring = static_cast<uint8_t*>(take(static_cast<size_t>(S) * (kern::kDraftRingKvBytes + kern::kDraftRingTagBytes),
+            snap_ring = static_cast<uint8_t*>(take(static_cast<size_t>(S) * (ring_kv_bytes() + kern::kDraftRingTagBytes),
                                                    "test: saved states"));
         hash_acc = static_cast<unsigned long long*>(take(64, "test: hashes"));
     }
@@ -1027,6 +1257,11 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
     if (!err) return err;
     moe_s = kern::moe_scratch(moe_base);
+    if (minicpm) {   // the rotary frequencies (double 1e7^(-i/32)), constant for every dense layer
+        double inv[32];
+        for (int i = 0; i < 32; ++i) inv[i] = std::pow(1e7, -(double)i / 32.0);
+        FP4_CUDA(cudaMemcpyAsync(mc_inv, inv, sizeof inv, cudaMemcpyHostToDevice, stream.get()));
+    }
     if (a8_shared) {   // dense_a8: the K8 shared expert's int8 rows in Q8 / QS (free while the MoE block runs)
         moe_s.a8x = Q8, moe_s.a8xs = QS;
         moe_s.a8h = Q8 + N * kH, moe_s.a8hs = QS + N;
@@ -1051,6 +1286,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     }
 
     // mapped: control, page table, head results, accept results, token history, forced routing
+    trace_phase("layout: mapped buffers");
     auto m1 = arena->mapped(sizeof(Control), "mapped: control");
     if (!m1) return std::unexpected(m1.error());
     ctl = static_cast<Control*>(m1->host), ctl_dev = static_cast<Control*>(m1->dev);
@@ -1079,7 +1315,17 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         if (!m8) return std::unexpected(m8.error());
         xstat_host = static_cast<int32_t*>(m8->host), xstat_dev = static_cast<int32_t*>(m8->dev);
     }
-    if (drafter) {
+    if (drafter && dspark) {
+        // DSpark results: [kWS][15] draft ids, [kWS][15] confidences, [kWS] confidence cuts (docs/minicpm/05).
+        auto m7 = arena->mapped(kWS * (2 * kern::kDsDrafts + 1) * 4, "mapped: dspark drafts");
+        if (!m7) return std::unexpected(m7.error());
+        dout_ids_host = static_cast<int32_t*>(m7->host), dout_ids_dev = static_cast<int32_t*>(m7->dev);
+        dout_q_host = reinterpret_cast<float*>(dout_ids_host + kWS * kern::kDsDrafts);
+        dout_q_dev = reinterpret_cast<float*>(dout_ids_dev + kWS * kern::kDsDrafts);
+        ds_count_host = dout_ids_host + 2 * kWS * kern::kDsDrafts;
+        ds_count_dev = dout_ids_dev + 2 * kWS * kern::kDsDrafts;
+        std::memset(dout_ids_host, 0, kWS * (2 * kern::kDsDrafts + 1) * 4);
+    } else if (drafter) {
         constexpr size_t kA = kern::kDraftAlt;
         auto m7 = arena->mapped(kWS * (kDraftCount + kA) * 8, "mapped: drafts");
         if (!m7) return std::unexpected(m7.error());
@@ -1159,7 +1405,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
 // Weight pointers and the kernels' layer descriptors.
 Result<void> Core::Impl::describe_layers() {
     const model::TextConfig& c = w->plan().config;
-    if (c.layers != kLayers || c.hidden != kH || c.vocab != kVocab) return fail("unexpected config sizes");
+    if (c.layers != kLayers || c.hidden != kH) return fail("unexpected config sizes");
+    if (minicpm ? (c.vocab != kVocabMc) : (c.vocab != kVocab)) return fail("unexpected vocab size");
     kind = c.layer_kind;
     auto ptr = [&](const std::string& name, uint64_t bytes = 0) -> Result<const void*> {
         const load::WeightRef* r = w->find(name);
@@ -1189,16 +1436,21 @@ Result<void> Core::Impl::describe_layers() {
         return {};
     };
     std::fill(std::begin(fam_bytes), std::end(fam_bytes), 0.0);
-    for (int l = 0; l < kLayers; ++l) {
-        FP4_TRY(hcmod(lname(l, "attn_hyper_connection"), true, &hc_attn[l]));
-        FP4_TRY(hcmod(lname(l, "mlp_hyper_connection"), true, &hc_mlp[l]));
+    trace_phase("weights: hyper-connections");
+    if (!minicpm) {   // MiniCPM has no hyper-connections: plain residuals + norms instead
+        for (int l = 0; l < kLayers; ++l) {
+            FP4_TRY(hcmod(lname(l, "attn_hyper_connection"), true, &hc_attn[l]));
+            FP4_TRY(hcmod(lname(l, "mlp_hyper_connection"), true, &hc_mlp[l]));
+        }
+        FP4_TRY(hcmod("model.language_model.hyper_connection_mixer", false, &hc_mixer));
     }
-    FP4_TRY(hcmod("model.language_model.hyper_connection_mixer", false, &hc_mixer));
 
     int ng = 0, nq = 0;
     gdn.clear(), qsa.clear();
+    trace_phase("weights: layers");
     for (int l = 0; l < kLayers; ++l) {
         if (kind[l] == model::LayerKind::gdn) {
+            if (minicpm) trace_phase(std::format("weights: layer {} gdn", l));
             gdn_index[l] = ng++;
             GdnLayer g;
             GET(pa, lname(l, "linear_attn.in_proj_a.weight"), 32ull * kH * 2);
@@ -1234,14 +1486,16 @@ Result<void> Core::Impl::describe_layers() {
             L.qs = qs;
             L.out = r, L.ld_out = gdn::kValue;
             L.o_debug = nullptr;
+            L.silu_gate = minicpm;   // MiniCPM's gated output norm (docs/minicpm/02)
             L.slots = ctl_gpu->gslot;
             L.max_slots = ws;
             if (chunk_cap) {   // the chunk form: one sequence, in place, no staging
                 gdn::Layer& C = g.Lc;
                 C = L;
                 C.m = cproj + kOffM, C.z = cproj + kOffZ, C.b = cproj + kOffB, C.a = cproj + kOffA;
-                C.stage = nullptr, C.qs = nullptr, C.out = nullptr;
-                C.out16 = cx16, C.ld_out16 = gdn::kValue;
+                C.stage = nullptr, C.qs = nullptr, C.out = minicpm ? mc_r : nullptr;
+                C.ld_out = gdn::kValue;
+                C.out16 = minicpm ? nullptr : cx16, C.ld_out16 = gdn::kValue;
                 C.slots = cctl_gpu->gslot, C.max_slots = 1;
             }
             g.Lf = L;
@@ -1249,6 +1503,43 @@ Result<void> Core::Impl::describe_layers() {
             gdn.push_back(g);
             fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + 8192.0 * 8 + 64 + 64 + 256 +
                             2.0 * gdn::kStateBytes;
+        } else if (minicpm) {
+            // MiniCPM full attention (docs/minicpm): the same projections, norms, rotary and gate as Qwen4, but
+            // dense causal attention over all cells (dense::) instead of the QSA indexer. No indexer tensors,
+            // no group keys, no budget.
+            trace_phase(std::format("weights: layer {} attn", l));
+            qsa_index[l] = nq++;
+            QsaLayer a;
+            GET(pq, lname(l, "self_attn.q_proj.weight"), 1ull * qsa::kQg * kH * 2);
+            GET(pk, lname(l, "self_attn.k_proj.weight"), 1ull * qsa::kKv * kH * 2);
+            GET(pv, lname(l, "self_attn.v_proj.weight"), 1ull * qsa::kKv * kH * 2);
+            GET(po, lname(l, "self_attn.o_proj.weight"), 1ull * kH * qsa::kOut * 2);
+            GET(nq_, lname(l, "self_attn.q_norm.weight"), 512);
+            GET(nk_, lname(l, "self_attn.k_norm.weight"), 512);
+            a.q = bf16_matrix(pq, qsa::kQg, kH);
+            a.k = bf16_matrix(pk, qsa::kKv, kH);
+            a.v = bf16_matrix(pv, qsa::kKv, kH);
+            a.o = bf16_matrix(po, kH, qsa::kOut);
+            qsa.push_back(a);
+            dense::Layer dw{};
+            dw.layer = qsa_index[l];
+            dw.q = q, dw.ld_q = qsa::kQg;
+            dw.k = k, dw.ld_k = qsa::kKv;
+            dw.v = v, dw.ld_v = qsa::kKv;
+            dw.qn = u16(nq_), dw.kn = u16(nk_);
+            dw.inv = mc_inv;
+            dw.pool = kv_pool, dw.pages = pages_dev, dw.ld_pages = ld_pages;
+            dw.Q = mc_q, dw.gate = mc_gate, dw.O = mc_r;
+            dw.slots = ctl_gpu->qslot, dw.max_slots = std::min(kQsaSlots, ws);
+            dw.row_pos = mc_pos, dw.row_state = mc_state;
+            dw.part = mc_part, dw.part_ml = mc_part_ml;   // window rows: flash decoding (dense.cu)
+            dense::Layer dc = dw;
+            dc.q = cproj + kCq, dc.ld_q = kGdnProj;
+            dc.k = cproj + kCk, dc.ld_k = kGdnProj;
+            dc.v = cproj + kCv, dc.ld_v = kGdnProj;
+            dc.slots = cctl_gpu->qslot, dc.max_slots = 1;
+            mc_attn[l] = McAttn{dw, dc};
+            fam_bytes[2] += ((double)qsa::kQg + 2 * qsa::kKv) * kH * 2 + (double)kH * qsa::kOut * 2 + 1536;
         } else {
             qsa_index[l] = nq++;
             QsaLayer a;
@@ -1305,24 +1596,58 @@ Result<void> Core::Impl::describe_layers() {
         // MoE (codes and scales get their moe layout in relayout())
         GET(prouter, lname(l, "mlp.gate.weight"), 256ull * kH * 2);
         GET(pgate, lname(l, "mlp.shared_expert_gate.weight"), 1ull * kH * 2);
-        GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 512ull * kH * 2);
-        GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 512ull * kH * 2);
-        GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * 512 * 2);
-        if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 512ull * kH * 2)
-            return fail("layer {}: shared expert gate_proj and up_proj are not stored back to back", l);
-        const load::ExpertLayer ex = w->experts(l);
-        kern::MoeLayer& M = moe[l];
-        M.router = prouter, M.gate_vec = pgate, M.sh_gu = psg, M.sh_down = psd;
-        M.gu_codes = ex.codes, M.gu_scales = ex.scales;
-        M.dn_codes = ex.codes + kern::kMoeGuCodeBytes * kern::kMoeExperts;
-        M.dn_scales = ex.scales + kern::kMoeGuScaleBytes * kern::kMoeExperts;
-        M.gu_scale2 = ex.scale2;                                  // rewritten as [gu 256 | dn 256 | up 256]
-        M.dn_scale2 = ex.scale2 + kern::kMoeExperts;
-        M.force = nullptr;
-        fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
+        if (minicpm) {
+            trace_phase(std::format("weights: layer {} moe", l));
+            // MiniCPM: routed experts NVFP4 as Qwen4's, but gate and up global scales differ (one scale each);
+            // the shared expert is NVFP4 too (three separate products, in mc_sh_*), and moe()'s shared path is
+            // skipped (no_shared: it read the zero buffers below only to add exactly 0).
+            const load::ExpertLayer ex = w->experts(l);
+            kern::MoeLayer& M = moe[l];
+            M.router = prouter, M.gate_vec = pgate, M.sh_gu = mc_zero_gu, M.sh_down = mc_zero_dn;
+            M.no_shared = true;
+            M.gu_codes = ex.codes, M.gu_scales = ex.scales;
+            M.dn_codes = ex.codes + kern::kMoeGuCodeBytes * kern::kMoeExperts;
+            M.dn_scales = ex.scales + kern::kMoeGuScaleBytes * kern::kMoeExperts;
+            M.gu_scale2 = ex.scale2;   // rewritten as [gate 256 | down 256 | up 256] in relayout()
+            M.gu_up_scale2 = ex.scale2 + 2 * kern::kMoeExperts;
+            M.gu_chains = 8;   // MiniCPM: the M1 proof's gate/up accumulation (prod_chains of the standalone matrix)
+            M.dn_scale2 = ex.scale2 + kern::kMoeExperts;
+            M.force = nullptr;
+            for (int p = 0; p < 3; ++p) {
+                const load::SharedMatrix sm = w->shared(l, p);
+                kern::ProdMatrix& m = p == 0 ? mc_sh_gu[l] : p == 1 ? mc_sh_up[l] : mc_sh_dn[l];
+                m.fmt = kern::WFmt::nvfp4;
+                m.M = p == 2 ? kH : kern::kMoeInner;
+                m.K = p == 2 ? kern::kMoeInner : kH;
+                m.chains = kern::prod_chains(kern::WFmt::nvfp4, m.M, m.K);
+                m.w = sm.codes, m.s = sm.scales, m.scale2 = sm.scale2_host;
+            }
+            GET(pinln, lname(l, "input_layernorm.weight"), 4096);
+            mc_inln[l] = u16(pinln);
+            GET(ppostln, lname(l, "post_attention_layernorm.weight"), 4096);
+            mc_postln[l] = u16(ppostln);
+            fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
+        } else {
+            GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 512ull * kH * 2);
+            GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 512ull * kH * 2);
+            GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * 512 * 2);
+            if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 512ull * kH * 2)
+                return fail("layer {}: shared expert gate_proj and up_proj are not stored back to back", l);
+            const load::ExpertLayer ex = w->experts(l);
+            kern::MoeLayer& M = moe[l];
+            M.router = prouter, M.gate_vec = pgate, M.sh_gu = psg, M.sh_down = psd;
+            M.gu_codes = ex.codes, M.gu_scales = ex.scales;
+            M.dn_codes = ex.codes + kern::kMoeGuCodeBytes * kern::kMoeExperts;
+            M.dn_scales = ex.scales + kern::kMoeGuScaleBytes * kern::kMoeExperts;
+            M.gu_scale2 = ex.scale2;                                  // rewritten as [gu 256 | dn 256 | up 256]
+            M.dn_scale2 = ex.scale2 + kern::kMoeExperts;
+            M.force = nullptr;
+            fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
+        }
     }
-    // PLE (layer c.ple_layer)
-    {
+    // PLE (layer c.ple_layer; MiniCPM has none: no PLE, no n-gram table, ple_layer is -1)
+    trace_phase("weights: ple");
+    if (!minicpm) {
         const int l = c.ple_layer;
         GET(pk, lname(l, "ple.key_proj.weight"), 8192ull * kH * 2);
         GET(pv, lname(l, "ple.value_proj.weight"), 1ull * kH * kH * 2);
@@ -1365,14 +1690,61 @@ Result<void> Core::Impl::describe_layers() {
         m.work = ple_work;
         fam_bytes[4] = (8192.0 + 2048) * kH * 2 + 3.0 * kW * 2 + 8192.0 * 8 + 16 * 128;
     }
-    GET(phead, "lm_head.weight", 1ull * kVocab * kH * 2);
+    trace_phase("weights: head");
+    GET(phead, "lm_head.weight", 1ull * vocab_ * kH * 2);
     lm_head = phead;
-    fam_bytes[5] = (double)kVocab * kH * 2;
+    fam_bytes[5] = (double)vocab_ * kH * 2;
     fam_bytes[6] = drafter ? 2048.0 * 10240 * 2 + 5.0 * 2 * 256 * 2048 * 2 : 0;   // ring commit: fc, k, v
-    GET(pemb, "model.language_model.embed_tokens.weight", 1ull * kVocab * kH * 2);
+    GET(pemb, "model.language_model.embed_tokens.weight", 1ull * vocab_ * kH * 2);
     embed = u16(pemb);
+    if (minicpm) {
+        mc_head = bf16_matrix(phead, vocab_, kH);
+        GET(pfin, "model.language_model.norm.weight", kH * 2);
+        mc_finln = u16(pfin);
+    }
 #undef GET
-    if (drafter) {   // DFlash 2 as shipped (src/kern/draft README "What the engine calls" 1)
+    trace_phase("weights: drafter");
+    if (drafter && dspark) {   // DSpark for MiniCPM (docs/minicpm/05)
+        kern::DsWeights dw{};
+        Result<void> err{};
+        auto D = [&](const std::string& name) -> const uint16_t* {
+            const load::WeightRef* r = w->find_drafter(name);
+            if (!r || !r->ptr) {
+                if (err) err = fail("dspark tensor {} not loaded", name);
+                return nullptr;
+            }
+            return static_cast<const uint16_t*>(r->ptr);
+        };
+        dw.fc = D("fc.weight");
+        dw.hidden_norm = D("hidden_norm.weight");
+        for (int l = 0; l < kern::kDsLayers; ++l) {
+            const std::string p = std::format("layers.{}.", l);
+            kern::DsLayerWeights& y = dw.layer[l];
+            y.input_norm = D(p + "input_layernorm.weight");
+            y.q_proj = D(p + "self_attn.q_proj.weight");
+            y.k_proj = D(p + "self_attn.k_proj.weight");
+            y.v_proj = D(p + "self_attn.v_proj.weight");
+            y.q_norm = D(p + "self_attn.q_norm.weight");
+            y.k_norm = D(p + "self_attn.k_norm.weight");
+            y.o_proj = D(p + "self_attn.o_proj.weight");
+            y.post_norm = D(p + "post_attention_layernorm.weight");
+            y.gate_proj = D(p + "mlp.gate_proj.weight");
+            y.up_proj = D(p + "mlp.up_proj.weight");
+            y.down_proj = D(p + "mlp.down_proj.weight");
+        }
+        dw.norm = D("norm.weight");
+        dw.markov_w1 = D("markov_head.markov_w1.weight");
+        dw.markov_w2 = D("markov_head.markov_w2.weight");
+        dw.conf_w = D("confidence_head.proj.weight");
+        dw.conf_b = D("confidence_head.proj.bias");
+        dw.embed = embed;
+        dw.lm_head = static_cast<const uint16_t*>(lm_head);
+        dw.mask_token = w->plan().drafter_config.mask_token;
+        dw.vocab = vocab_;
+        if (!err) return err;
+        dsmodel = kern::dspark_model(dw);
+        dsmodel.scratch_slots = 1;
+    } else if (drafter) {   // DFlash 2 as shipped (src/kern/draft README "What the engine calls" 1)
         kern::DraftWeights dw{};
         Result<void> err{};
         auto D = [&](const std::string& name) -> const uint16_t* {
@@ -1447,15 +1819,16 @@ Result<void> Core::Impl::relayout() {
             return fail("layer {}: unexpected expert layout of the loader", l);
         FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, kv_pool,
                                   stream.get()));
-        // weight_scale_2 [e][gate, up, down] -> [gate 256 | down 256 | up 256]; gate == up is what moe assumes
+        // weight_scale_2 [e][gate, up, down] -> [gate 256 | down 256 | up 256]; Qwen4's gate == up is what moe
+        // assumes, MiniCPM keeps its own gate and up scales (moe's gu_up_scale2).
         for (int e = 0; e < E; ++e) {
             const float g = ex.scale2_host[3 * e], up = ex.scale2_host[3 * e + 1], dn = ex.scale2_host[3 * e + 2];
-            if (g != up) return fail("layer {} expert {}: gate and up weight_scale_2 differ ({} vs {})", l, e, g, up);
+            if (!minicpm && g != up) return fail("layer {} expert {}: gate and up weight_scale_2 differ ({} vs {})", l, e, g, up);
             s2[e] = g, s2[E + e] = dn, s2[2 * E + e] = up;
         }
         FP4_CUDA(cudaMemcpyAsync(const_cast<float*>(ex.scale2), s2.data(), s2.size() * 4, cudaMemcpyHostToDevice, stream.get()));
         FP4_CUDA(cudaStreamSynchronize(stream.get()));   // s2 is reused, the scratch too
-        FP4_CUDA(interleave_shared(static_cast<uint16_t*>(const_cast<void*>(moe[l].sh_gu)), kv_pool, stream.get()));
+        if (!minicpm) FP4_CUDA(interleave_shared(static_cast<uint16_t*>(const_cast<void*>(moe[l].sh_gu)), kv_pool, stream.get()));
     }
     FP4_TRY(stream.sync());
     relayout_s = seconds_since(t);
@@ -1731,6 +2104,10 @@ Result<void> Core::Impl::hess_init() {
             add(l, 3, kern::kMoeInner, "sh_down");
         }
     }
+    if (minicpm) {   // the lm_head input (the final norm's output; record_chunk accumulates it, see mc_hacc)
+        mc_hess_head = static_cast<int>(hess.size());
+        hess.push_back({kLayers, kH, "head_in", nullptr});
+    }
     if (hess.empty()) return fail("NIBBLER_W4_HESS_SET={} selects nothing", hs ? hs : "");
     size_t total = 0;
     for (Hess& h : hess) {
@@ -1783,6 +2160,31 @@ Result<void> Core::Impl::convert_stage2() {
     const auto t = Clock::now();
     cudaStream_t cs = stream.get();
     auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out) -> Result<void> {
+        if (mc_k8f) {   // MiniCPM calibrated int8: the file's fragment-order codes and F32 row scales of
+                        // mc_k8_name over the tensor's front bytes (k8_bytes layout), no RTN.
+            const model::TensorInfo* tw = w4_index->find(mc_k8_name + ".weight");
+            const model::TensorInfo* ts = w4_index->find(mc_k8_name + ".weight_scale");
+            if (!tw || !ts) return {};   // not in the file (a partial file, sequential calibration): BF16
+            if (tw->dtype != model::DType::u8 || tw->ndim != 2 || tw->shape[0] != m.M || tw->shape[1] != m.K ||
+                ts->dtype != model::DType::f32 || ts->ndim != 1 || ts->shape[0] != m.M)
+                return fail("MiniCPM int8 side file: {} has the wrong shape for {}x{}", mc_k8_name, m.M, m.K);
+            auto rd = [&](const model::TensorInfo* ti, void* dst, size_t bytes) {
+                return _fseeki64(w4_fp, static_cast<long long>(ti->offset), SEEK_SET) == 0 &&
+                       std::fread(dst, 1, bytes, w4_fp) == bytes;
+            };
+            FP4_TRY(stream.sync());   // earlier conversions run on the stream; the copies below are plain
+            std::vector<uint8_t> codes(static_cast<size_t>(m.M) * m.K);
+            std::vector<float> scales(static_cast<size_t>(m.M));
+            if (!rd(tw, codes.data(), codes.size()) || !rd(ts, scales.data(), scales.size() * 4))
+                return fail("MiniCPM int8 side file: {} read error", mc_k8_name);
+            uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
+            FP4_CUDA(cudaMemcpy(dst, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+            FP4_CUDA(cudaMemcpy(dst + codes.size(), scales.data(), scales.size() * 4, cudaMemcpyHostToDevice));
+            *out = kern::K8Matrix{m.M, m.K, kern::prod8_chains(m.M, m.K), dst,
+                                  reinterpret_cast<const float*>(dst + codes.size())};
+            k8_freed += static_cast<double>(m.M) * m.K * 2 - static_cast<double>(kern::k8_bytes(m.M, m.K));
+            return {};
+        }
         const size_t b8 = kern::k8_bytes(m.M, m.K);
         if (static_cast<double>(kv_pages) * page_b < static_cast<double>(b8)) return fail("KV pool too small for the conversion");
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
@@ -1916,7 +2318,7 @@ Result<void> Core::Impl::convert_stage2() {
         stage2g = 0, w4 = false;
         null_weight = true;
     }
-    if (stage2g & kStageGdn) {
+    if ((stage2g & kStageGdn) && !minicpm) {
         bool all_fused = true;
         for (const GdnLayer& g : gdn) all_fused = all_fused && g.fused;
         if (!all_fused) stage2g &= ~kStageGdn;   // the K8 path needs [a; b; qkv; z] back to back (this checkpoint has it)
@@ -1960,11 +2362,113 @@ Result<void> Core::Impl::convert_stage2() {
             }
         }
     }
+    if (minicpm && mc_k8_gdn) {   // MiniCPM dense matrices -> K8 (docs/minicpm/04): each GDN layer's four
+                                  // in_proj parts and out_proj (the separate matrices its record paths run).
+        for (int l = 0; l < kLayers; ++l) {
+            if (kind[l] != model::LayerKind::gdn) continue;
+            GdnLayer& g = gdn[gdn_index[l]];
+            if (mc_k8_gab) {
+                mc_k8_name = lname(l, "linear_attn.in_proj_a");
+                FP4_TRY(convert(g.a, &g.a8));
+                mc_k8_name = lname(l, "linear_attn.in_proj_b");
+                FP4_TRY(convert(g.b, &g.b8));
+                fam_bytes[1] -= 64.0 * kH - 4.0 * 64;
+            }
+            if (mc_k8_gqkvz) {
+                mc_k8_name = lname(l, "linear_attn.in_proj_qkv");
+                FP4_TRY(convert(g.qkv, &g.qkv8));
+                mc_k8_name = lname(l, "linear_attn.in_proj_z");
+                FP4_TRY(convert(g.z, &g.z8));
+                fam_bytes[1] -= (double)(gdn::kQkv + gdn::kValue) * kH - 4.0 * (gdn::kQkv + gdn::kValue);
+            }
+            if (mc_k8_gout) {
+                mc_k8_name = lname(l, "linear_attn.out_proj");
+                FP4_TRY(convert(g.out, &g.out8));
+                fam_bytes[1] -= (double)kH * gdn::kValue - 4.0 * kH;
+            }
+        }
+    }
+    if (minicpm && mc_k8f && !mc_k8_attn_skip) {   // the attention matrices from the int8 side file
+                                                   // (stage2g's attn bits stay clear for MiniCPM, so the
+                                                   // Qwen4 part() conversion below does not RTN them)
+        for (int l = 0; l < kLayers; ++l) {
+            if (kind[l] == model::LayerKind::gdn) continue;
+            QsaLayer& a = qsa[qsa_index[l]];
+            mc_k8_name = lname(l, "self_attn.q_proj");
+            FP4_TRY(convert(a.q, &a.q8));
+            mc_k8_name = lname(l, "self_attn.k_proj");
+            FP4_TRY(convert(a.k, &a.k8m));
+            mc_k8_name = lname(l, "self_attn.v_proj");
+            FP4_TRY(convert(a.v, &a.v8));
+            mc_k8_name = lname(l, "self_attn.o_proj");
+            FP4_TRY(convert(a.o, &a.o8));
+            fam_bytes[2] -= (double)(qsa::kQg + 2 * qsa::kKv) * kH - 4.0 * (qsa::kQg + 2 * qsa::kKv) +
+                            (double)kH * qsa::kOut - 4.0 * kH;
+        }
+    }
+    if (minicpm && mc_k8_head &&
+        static_cast<double>(kv_pages) * page_b >= static_cast<double>(kern::k8_bytes(mc_head.M, mc_head.K))) {
+        // lm_head -> K8 (when the KV pool can hold its conversion scratch; else the head stays BF16).
+        mc_k8_name = "lm_head";
+        FP4_TRY(convert(mc_head, &mc_head8));
+        fam_bytes[5] -= (double)mc_head.M * mc_head.K - 4.0 * mc_head.M;
+    }
+    if (minicpm && mc_w4) {   // MiniCPM dense matrices -> calibrated NVFP4 in place (the side file opened in
+                              // open(); convert_w4 takes each matrix's rows from it, else RTN). The four GDN
+                              // in_proj parts convert separately: the solver wrote them with the fused
+                              // group's one scale2, which each part's file tensors carry.
+                              // NIBBLER_MC_W4_SKIP=<types> (measurement): those types stay BF16.
+        const std::string mc_skip = [] {
+            const char* e = std::getenv("NIBBLER_MC_W4_SKIP");
+            return e && *e ? std::string(",") + e + "," : std::string();
+        }();
+        auto mc_w4s = [&](const char* t) {
+            return mc_skip.find(std::string(",") + t + ",") != std::string::npos;
+        };
+        for (int l = 0; l < kLayers; ++l) {
+            if (kind[l] == model::LayerKind::gdn) {
+                GdnLayer& g = gdn[gdn_index[l]];
+                if (!mc_w4s("gdn_in")) {
+                    FP4_TRY(convert_w4(g.a, &g.a, {{lname(l, "linear_attn.in_proj_a"), 32}}));
+                    FP4_TRY(convert_w4(g.b, &g.b, {{lname(l, "linear_attn.in_proj_b"), 32}}));
+                    FP4_TRY(convert_w4(g.qkv, &g.qkv, {{lname(l, "linear_attn.in_proj_qkv"), gdn::kQkv}}));
+                    FP4_TRY(convert_w4(g.z, &g.z, {{lname(l, "linear_attn.in_proj_z"), gdn::kValue}}));
+                    fam_bytes[1] -= (double)kGdnProj * kH * (2 - 9.0 / 16);
+                }
+                if (!mc_w4s("gdn_out")) {
+                    FP4_TRY(convert_w4(g.out, &g.out, {{lname(l, "linear_attn.out_proj"), kH}}));
+                    fam_bytes[1] -= (double)kH * gdn::kValue * (2 - 9.0 / 16);
+                }
+            } else {
+                QsaLayer& a = qsa[qsa_index[l]];
+                if (!mc_w4s("attn_q")) {
+                    FP4_TRY(convert_w4(a.q, &a.q, {{lname(l, "self_attn.q_proj"), qsa::kQg}}));
+                    fam_bytes[2] -= (double)qsa::kQg * kH * (2 - 9.0 / 16);
+                }
+                if (!mc_w4s("attn_k")) {
+                    FP4_TRY(convert_w4(a.k, &a.k, {{lname(l, "self_attn.k_proj"), qsa::kKv}}));
+                    fam_bytes[2] -= (double)qsa::kKv * kH * (2 - 9.0 / 16);
+                }
+                if (!mc_w4s("attn_v")) {
+                    FP4_TRY(convert_w4(a.v, &a.v, {{lname(l, "self_attn.v_proj"), qsa::kKv}}));
+                    fam_bytes[2] -= (double)qsa::kKv * kH * (2 - 9.0 / 16);
+                }
+                if (!mc_w4s("attn_o")) {
+                    FP4_TRY(convert_w4(a.o, &a.o, {{lname(l, "self_attn.o_proj"), kH}}));
+                    fam_bytes[2] -= (double)kH * qsa::kOut * (2 - 9.0 / 16);
+                }
+            }
+        }
+        if (!mc_w4s("head")) {
+            FP4_TRY(convert_w4(mc_head, &mc_head, {{"lm_head", vocab_}}));
+            fam_bytes[5] -= (double)vocab_ * kH * (2 - 9.0 / 16);
+        }
+    }
     // The model layers whose part a group converts (bit l = layer l): o_proj and the shared expert only where the gate
     // measured them harmless (tests/gate/README.md, M9: their forced delta NLL is spread over the layers, about
     // +0.001 to +0.004 per layer for o_proj in layers 11-19 and +0.0026 for the shared expert of layers 20-39).
     // Gate audit: NIBBLER_GATE_LAYERS=a-b (or a) converts the attn parts and the shared expert in layers a..b instead.
-    uint64_t mask_qkv = ~0ull, mask_o = kAttnOLayers, mask_shared = kSharedLayers;
+    uint64_t mask_qkv = ~0ull, mask_o = minicpm ? ~0ull : kAttnOLayers, mask_shared = kSharedLayers;
     if (const char* gl = std::getenv("NIBBLER_GATE_LAYERS"); gl && *gl) {
         const int lo = std::atoi(gl);
         const char* d = std::strchr(gl, '-');
@@ -2193,6 +2697,30 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         return gpu::check(kern::prod(m, xfmt, xp, m.K, y, ldy ? ldy : m.M, rows, nlive, s), "prod");
     };
     // (not for an 8-bit product with int8 rows: prodx quantizes the f32 rows directly)
+    // MiniCPM products (mc_prod): the same canonical product on f32 rows, never the 16-bit rows (X16/Z16 are the
+    // Qwen4 chunk path's; MiniCPM keeps f32 everywhere, as the M1 proof ran).
+    auto mc_prod = [&](const kern::ProdMatrix& m, const float* xf, float* y, int ldy = 0) -> Result<void> {
+        if (mc_w4 && m.fmt == kern::WFmt::nvfp4) {   // W4 (docs/minicpm/04): f16(bf16(x)) rows and the 1-row
+                                                     // kernel, as the chunk path below (its 32-row slices of
+                                                     // this kernel; the tile kernel sums in a different order,
+                                                     // which the chunk-vs-window bound measures)
+            FP4_TRY(gpu::check(kern::prod_round_rows_bh(kern::XFmt::f32, xf, m.K, mc_w16, m.K, m.K, rows, nlive,
+                                                        s),
+                               "prod_round_rows_bh (mc)"));
+            return gpu::check(kern::prod(m, kern::XFmt::x16, mc_w16, m.K, y, ldy ? ldy : m.M, rows, nlive, s),
+                              "prod (mc w4)");
+        }
+        return gpu::check(kern::prod(m, kern::XFmt::f32, xf, m.K, y, ldy ? ldy : m.M, rows, nlive, s), "prod (mc)");
+    };
+    // MiniCPM K8 products (docs/minicpm/04): a dense matrix's K8 form when it was converted, else mc_prod.
+    // prod8 on f32 rows gives the bits of the BF16 product of the expanded weights (k8.h), as in chunks.
+    auto mc_prodk = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8, const float* xf, float* y,
+                        int ldy = 0) -> Result<void> {
+        if (m8.w)
+            return gpu::check(kern::prod8(m8, kern::XFmt::f32, xf, m.K, y, ldy ? ldy : m.M, rows, nlive, s),
+                              "prod8 (mc)");
+        return mc_prod(m, xf, y, ldy);   // BF16 or W4 (its f16(bf16(x)) tile form), as the chunk path
+    };
     auto round_z = [&](const float* z, int K, const kern::K8Matrix& next, const kern::ProdMatrix& m) -> Result<void> {
         if (m.fmt == kern::WFmt::nvfp4)   // dense_w4: f16(bf16(z)) at every row count (prodx)
             return gpu::check(kern::prod_round_rows_bh(XFmt::f32, z, K, Z16, K, K, rows, nlive, s), "prod_round_rows_bh");
@@ -2216,7 +2744,12 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
     };
     int tap_k = 0;
     for (int l = 0; l < kLayers; ++l) {
-        FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, true));
+        if (minicpm) {
+            // Plain residual stream: embed once, then RMSNorm of the stream before every block.
+            if (l == 0) FP4_CUDA(engine::mc_embed(embed, ctl_gpu->ids, mc_h, kH, rows, s));
+            FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_inln[l], X, rows, kH, s));
+        } else
+            FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, true));
         if (debug) {
             FP4_TRY(tap({Wv, taps.w_attn + 4 * l, 4}, l == 0 ? TapPiece{R, taps.stream0, kW} : TapPiece{}));
         }
@@ -2229,7 +2762,13 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (kind[l] == model::LayerKind::gdn) {
             if (fam & kGdn) {
                 const GdnLayer& g = gdn[gdn_index[l]];
-                if (g.k8 || g.fused) {
+                if (minicpm) {
+                    FP4_TRY(mc_prodk(g.a, g.a8, X, proj + kOffA, kGdnProj));
+                    FP4_TRY(mc_prodk(g.b, g.b8, X, proj + kOffB, kGdnProj));
+                    FP4_TRY(mc_prodk(g.qkv, g.qkv8, X, proj + kOffM, kGdnProj));
+                    FP4_TRY(mc_prodk(g.z, g.z8, X, proj + kOffZ, kGdnProj));
+                    count(1, 4);
+                } else if (g.k8 || g.fused) {
                     FP4_TRY(prodx(g.in, &g.in8, false, X, proj, kGdnProj));
                     count(1, 1);
                 } else {
@@ -2241,11 +2780,13 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 }
                 FP4_CUDA(gdn::prep(g.L, rows, s));
                 FP4_CUDA(gdn::window(g.L, s));
-                FP4_TRY(round_z(r, gdn::kValue, g.out8, g.out));
-                FP4_TRY(prodx(g.out, &g.out8, true, r, Y, kH));
+                if (!minicpm) FP4_TRY(round_z(r, gdn::kValue, g.out8, g.out));
+                if (minicpm) FP4_TRY(mc_prodk(g.out, g.out8, r, Y));
+                else FP4_TRY(prodx(g.out, &g.out8, true, r, Y, kH));
                 count(1, x16 && !(g.out8.w && a8 && a8_out) ? 4 : 3);
+                if (minicpm) FP4_CUDA(engine::mc_resadd(mc_h, Y, (size_t)rows * kH, s));
             }
-        } else if (fam & kQsa) {
+        } else if ((fam & kQsa) && !minicpm) {
             const QsaLayer& a = qsa[qsa_index[l]];
             // a part converted to K8 (stage 2) runs prod8, the others their BF16 product
             FP4_TRY(prodx(a.q, &a.q8, false, X, q));
@@ -2256,14 +2797,54 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             if (!a.L.out16) FP4_TRY(round_z(u, qsa::kOut, a.o8, a.o));   // out16: the merge wrote Z16
             FP4_TRY(prodx(a.o, &a.o8, true, u, Y));
             count(2, x16 && !(a.o8.w && a8 && a8_out) ? 11 : 10);
+        } else if (minicpm && (fam & kQsa)) {
+            // MiniCPM full attention: projections as Qwen4's, then dense causal attention over all
+            // cells (no indexer, no budget), gate multiply, o_proj. Same math as tests/minicpm.
+            const QsaLayer& a = qsa[qsa_index[l]];
+            FP4_TRY(mc_prodk(a.q, a.q8, X, q, qsa::kQg));
+            FP4_TRY(mc_prodk(a.k, a.k8m, X, k, qsa::kKv));
+            FP4_TRY(mc_prodk(a.v, a.v8, X, v, qsa::kKv));
+            count(2, 3);
+            const dense::Layer D = mc_attn[l].w;
+            FP4_CUDA(dense::expand(D, rows, s));
+            FP4_CUDA(dense::prep(D, rows, s));
+            FP4_CUDA(dense::attend(D, rows, s));
+            count(2, D.part ? 4 : 3);   // flash decoding: attend is two kernels (splits + merge)
+            FP4_CUDA(engine::mc_gate_mul(mc_r, mc_gate, mc_r, (size_t)rows * qsa::kOut, s));
+            FP4_TRY(mc_prodk(a.o, a.o8, mc_r, Y));
+            count(2, 1);
+            FP4_CUDA(engine::mc_resadd(mc_h, Y, (size_t)rows * kH, s));
         }
-        FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold));
+        if (minicpm) FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_postln[l], X, rows, kH, s));
+        else FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold));
         if (debug) FP4_TRY(tap({Wv, taps.w_mlp + 4 * l, 4}));
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
             if (debug) M.force = force_dev + 8 * l;
             FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
-            count(3, moe_s.a8x ? 8 : 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
+            count(3, moe_s.a8x ? 8 : M.no_shared ? 6 : 4);   // (no_shared: router, top-k, xh write, routed
+                                                             // gate+up, down, combine) else start, routed, shared down
+            if (minicpm) {
+                // The shared expert is NVFP4 with its own global scales (no fused form): three products and
+                // the scalar sigmoid gate, added on top (moe's own shared path added exactly 0 from zeros).
+                FP4_TRY(mc_prod(mc_sh_gu[l], X, mc_g, kern::kMoeInner));
+                FP4_TRY(mc_prod(mc_sh_up[l], X, mc_u, kern::kMoeInner));
+                FP4_CUDA(engine::mc_silu_mul(mc_g, mc_u, mc_hs, (size_t)rows * kern::kMoeInner, s));
+                FP4_TRY(mc_prod(mc_sh_dn[l], mc_hs, mc_sd, kH));
+                FP4_TRY(mc_prod(bf16_matrix(M.gate_vec, 1, kH), X, mc_zv, 1));
+                FP4_CUDA(engine::mc_scale_add(Y, mc_sd, mc_zv, rows, kH, s));
+                count(3, 8);
+                FP4_CUDA(engine::mc_resadd(mc_h, Y, (size_t)rows * kH, s));
+                // MiniCPM debug (opt.debug): row 0's residual after every layer, for the M1-style RMS dump.
+                if (mc_tap) FP4_TRY(tap({mc_h, mc_tap + (size_t)l * kH, kH}));
+                // DSpark tap (docs/minicpm/05): the residual after layers 3, 11, 19, 27, 35, per row.
+                if (dspark) {
+                    static constexpr int kDsTap[5] = {3, 11, 19, 27, 35};
+                    for (int t = 0; t < 5; ++t)
+                        if (l == kDsTap[t])
+                            FP4_CUDA(tap_rows(mc_h, dtaps + t * kH, kTapLd, nlive, rows, nullptr, rows, s));
+                }
+            }
             if (xstat_dev && full && !debug)
                 FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kRows * 8,
                              rows * 8}));
@@ -2273,7 +2854,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                         {moe_s.w, taps.wts + 8 * l, 8}));
             FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + 8 * l, 8}));
         }
-        if (l == 0 && (fam & kPle)) {
+        if (l == 0 && (fam & kPle) && !minicpm) {
             ple::Gather g = ple_gather;
             g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e;
             FP4_CUDA(ple::gather_rows(g, rows, s));
@@ -2286,14 +2867,21 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         }
     }
     if (full) {
-        FP4_TRY(hc_read(hc_mixer, hc::Source::kFold));
+        if (minicpm) FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_finln, X, rows, kH, s));   // final norm, not the mixer
+        else FP4_TRY(hc_read(hc_mixer, hc::Source::kFold));
         if (debug) FP4_TRY(tap({X, taps.h, kH}));
         if (fam & kHead) {
             kern::HeadOut ho;
             ho.logits = logits, ho.ldl = kVocab;
             ho.argmax = head_dev->argmax, ho.max_logit = head_dev->max_logit, ho.lse = head_dev->lse;
             ho.top_id = head_dev->top_id, ho.top_logit = head_dev->top_logit, ho.top_logprob = head_dev->top_logprob;
-            if (stage2g & kStageHead) {
+            if (minicpm) {
+                // The head at the MiniCPM width, padded with -inf to the kVocab rows head_select reads.
+                FP4_TRY(mc_prodk(mc_head, mc_head8, X, logits, kVocab));
+                FP4_CUDA(engine::mc_head_pad(logits, rows, vocab_, kVocab, s));
+                FP4_CUDA(kern::head_select(rows, nlive, kTopK, ho, head_scratch, s));
+                count(5, 4);
+            } else if (stage2g & kStageHead) {
                 if (debug)
                     FP4_CUDA(kern::head2_full(head2m, kern::XFmt::f32, X, kH, rows, nlive, kTopK, ho, head_scratch, s, true,
                                               ctl_gpu->hfull));
@@ -2325,14 +2913,26 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         }
         // No GDN commit here: the kept rows are replayed by the slot's next window (lazy commit, README) or a flush.
     }
-    if (fam & kQsa) {
+    if ((fam & kQsa) && !minicpm) {
         // TAIL commit; it reads keep (written by the accept) after griddepcontrol.wait (src/kern/qsa README).
+        // MiniCPM writes its KV cells in dense::prep: nothing to commit.
         qsa::Commit cm{ctl_gpu->qslot, ws, tail, rwin, qsa::scratch_rwin(kRows), leaf_kv, qsa::kLeafKvBytes, kv_pool,
                        pages_dev, ld_pages, kv8};
         FP4_CUDA(qsa::commit(cm, s));
         count(2, 1);
     }
-    if (with_drafter) {
+    if (with_drafter && dspark) {
+        // DSpark ring commit of the window's rows, then its block for the first drafted slot (docs/minicpm/05).
+        FP4_CUDA(kern::dspark_commit(dsmodel, rings, dtaps, kTapLd, ctl_gpu->drow, rows, &ctl_gpu->dc_n,
+                                     full ? ring_end : nullptr, ds_scratch, s));
+        count(6, 20);
+        if (full && draft_slots > 0) {
+            kern::DsOut o{dout_ids_dev, dout_q_dev, ds_count_dev};
+            FP4_CUDA(kern::dspark_round(dsmodel, rings, reinterpret_cast<const kern::DraftSlot*>(dslot), 1,
+                                        &ctl_gpu->ds_n, o, ds_scratch, s));
+            count(6, 92);
+        }
+    } else if (with_drafter) {
         // DFlash 2 ring commit of the window's rows (A11): in a round only rows below ring_end (the kept ones) land;
         // the prompt form keeps every row.
         if (dmodel.nvfp4)   // f16 taps: the fc product reads them once per CTA (src/kern/draft "Many-row products")
@@ -2441,7 +3041,101 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         return m.fmt == kern::WFmt::nvfp4 && !(pk8 && m8.w);
     };
     const kern::K8Matrix no8{};
+    // MiniCPM products (chunks): prod_rows on the f32 rows, as the M1 proof ran and as Qwen4's chunk path
+    // runs (prod16 above). Past 32 rows it takes the 16-bit tile path (each weight read once for the whole
+    // chunk, not once per 32-row block), rounding the f32 rows into mc_x16 first; A1: every row keeps
+    // exactly the bits of prod() for that row alone, so chunk and window rows stay identical.
+    auto mc_rows = [&](const kern::ProdMatrix& m, const kern::K8Matrix* m8, const float* xf, float* y,
+                       int ldy = 0) -> Result<void> {
+        const int Y = ldy ? ldy : m.M;
+        if (m8 && m8->w) {   // K8 (docs/minicpm/04): bf16 rows in mc_x16, then the int8 product (k8.h: the
+                             // same bits as prod8 on the window path)
+            FP4_TRY(gpu::check(kern::prod_round_rows(kern::WFmt::bf16, xf, m.K, mc_x16, m.K, m.K, rows, nlive, s),
+                               "prod_round_rows (mc)"));
+            return gpu::check(kern::prod8_rows(*m8, mc_x16, m.K, y, Y, rows, nlive, s, true, nullptr),
+                              "prod8_rows (mc)");
+        }
+        if (mc_w4 && m.fmt == kern::WFmt::nvfp4) {   // W4: f16(bf16(x)) rows in 32-row slices of the window
+                                                     // path's 1-row kernel (A1: a row's bits do not depend on
+                                                     // the slice it sits in; the tile kernel sums differently
+                                                     // and the chunk-vs-window bound measures it). The slices
+                                                     // re-read the weights per slice: prompt chunks get
+                                                     // slower, decode keeps the fast kernel.
+            FP4_TRY(gpu::check(kern::prod_round_rows_bh(kern::XFmt::f32, xf, m.K, mc_x16, m.K, m.K, rows, nlive,
+                                                        s),
+                               "prod_round_rows_bh (mc)"));
+            for (int r0 = 0; r0 < rows; r0 += 32) {
+                const int rn = std::min(32, rows - r0);
+                FP4_TRY(gpu::check(kern::prod(m, kern::XFmt::x16, mc_x16 + static_cast<size_t>(r0) * m.K, m.K,
+                                              y + static_cast<size_t>(r0) * Y, Y, rn, nullptr, s),
+                                   "prod (mc w4 slice)"));
+            }
+            return {};
+        }
+        return gpu::check(kern::prod_rows(m, kern::XFmt::f32, xf, m.K, y, Y, rows, nlive, s, true, mc_x16),
+                          "prod_rows (mc)");
+    };
+    // MiniCPM calibration (NIBBLER_W4_HESS): H += X^T X of a dense matrix's f32 input rows (rounded to bf16
+    // in mc_x16, as hess_accum reads), which = 0 the layer input, 1 the out/o_proj input, -1 the lm_head
+    // input. Nothing is enqueued when no Hessian is open.
+    auto mc_hacc = [&](int l, int which, const float* xf, int K) -> Result<void> {
+        if (hess.empty()) return {};
+        const int i = which < 0 ? mc_hess_head : hess_at[l][which];
+        if (i < 0) return {};
+        FP4_TRY(gpu::check(kern::prod_round_rows(kern::WFmt::bf16, xf, K, mc_x16, K, K, rows, nlive, s),
+                           "prod_round_rows (mc hess)"));
+        return gpu::check(hess_accum(mc_x16, K, K, nlive, rows, hess[i].H, hess_n + i, s), "hess_accum (mc)");
+    };
+    if (score && minicpm) return fail("score mode is not served for this model");
     for (int l = l0; l < l1; ++l) {
+        if (minicpm) {
+            // Plain residual dataflow over the whole chunk (docs/minicpm/02): embed once, then per layer
+            // input_layernorm, the block, post_attention_layernorm, the MoE, all with residual adds.
+            if (l == l0) FP4_CUDA(engine::mc_embed(embed, cctl_gpu->ids, mc_h, kH, rows, s));
+            FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_inln[l], mc_x, rows, kH, s));
+            FP4_TRY(mc_hacc(l, 0, mc_x, kH));
+            if (kind[l] == model::LayerKind::gdn) {
+                const GdnLayer& g = gdn[gdn_index[l]];
+                FP4_TRY(mc_rows(g.a, &g.a8, mc_x, cproj + kOffA, kGdnProj));
+                FP4_TRY(mc_rows(g.b, &g.b8, mc_x, cproj + kOffB, kGdnProj));
+                FP4_TRY(mc_rows(g.qkv, &g.qkv8, mc_x, cproj + kOffM, kGdnProj));
+                FP4_TRY(mc_rows(g.z, &g.z8, mc_x, cproj + kOffZ, kGdnProj));
+                FP4_CUDA(gdn::chunk(g.Lc, s));   // r as f32 rows into mc_r (out16 null, silu gate)
+                FP4_TRY(mc_hacc(l, 1, mc_r, gdn::kValue));
+                FP4_TRY(mc_rows(g.out, &g.out8, mc_r, mc_y, kH));
+            } else {
+                const QsaLayer& a = qsa[qsa_index[l]];
+                FP4_TRY(mc_rows(a.q, &a.q8, mc_x, cproj + kCq, kGdnProj));
+                FP4_TRY(mc_rows(a.k, &a.k8m, mc_x, cproj + kCk, kGdnProj));
+                FP4_TRY(mc_rows(a.v, &a.v8, mc_x, cproj + kCv, kGdnProj));
+                const dense::Layer D = mc_attn[l].c;
+                FP4_CUDA(dense::expand(D, rows, s));
+                FP4_CUDA(dense::prep(D, rows, s));
+                FP4_CUDA(dense::attend(D, rows, s));
+                FP4_CUDA(engine::mc_gate_mul(mc_r, mc_gate, mc_r, (size_t)rows * qsa::kOut, s));
+                FP4_TRY(mc_hacc(l, 1, mc_r, qsa::kOut));
+                FP4_TRY(mc_rows(a.o, &a.o8, mc_r, mc_y, kH));
+            }
+            FP4_CUDA(engine::mc_resadd(mc_h, mc_y, (size_t)rows * kH, s));
+            FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_postln[l], mc_x, rows, kH, s));
+            FP4_CUDA(kern::moe_prompt(moe[l], mc_x, kH, mc_y, kH, rows, nlive, moe_ps, s));
+            FP4_TRY(mc_rows(mc_sh_gu[l], nullptr, mc_x, mc_g, kern::kMoeInner));
+            FP4_TRY(mc_rows(mc_sh_up[l], nullptr, mc_x, mc_u, kern::kMoeInner));
+            FP4_CUDA(engine::mc_silu_mul(mc_g, mc_u, mc_hs, (size_t)rows * kern::kMoeInner, s));
+            FP4_TRY(mc_rows(mc_sh_dn[l], nullptr, mc_hs, mc_sd, kH));
+            FP4_TRY(mc_rows(bf16_matrix(moe[l].gate_vec, 1, kH), nullptr, mc_x, mc_zv, 1));
+            FP4_CUDA(engine::mc_scale_add(mc_y, mc_sd, mc_zv, rows, kH, s));
+            FP4_CUDA(engine::mc_resadd(mc_h, mc_y, (size_t)rows * kH, s));
+            // DSpark tap (docs/minicpm/05): the residual after layers 3, 11, 19, 27, 35 into the ring taps.
+            if (dspark) {
+                static constexpr int kDsTap[5] = {3, 11, 19, 27, 35};
+                for (int t = 0; t < 5; ++t)
+                    if (l == kDsTap[t])
+                        FP4_CUDA(tap_rows(mc_h, taps_ring + t * kH, kTapLd, nlive, rows, &cctl_gpu->tap_off,
+                                          kRingTapRows, s));
+            }
+            continue;
+        }
         const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
         // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
         // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
@@ -2562,7 +3256,12 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             FP4_CUDA(ple::mix_rows(m, rows, s));
         }
     }
-    if (l1 == kLayers) {
+    if (minicpm && l1 == kLayers && !hess.empty()) {   // lm_head input Hessian: the final norm of the chunk's
+                                                       // residual (calibration only; nothing else reads mc_x here)
+        FP4_CUDA(engine::mc_rmsnorm(mc_h, mc_finln, mc_x, rows, kH, s));
+        FP4_TRY(mc_hacc(0, -1, mc_x, kH));
+    }
+    if (l1 == kLayers && !minicpm) {
         qsa::Commit cm{cctl_gpu->qslot, 1, tail, crwin, qsa::scratch_rwin(chunk_cap)};
         cm.kv8 = kv8;
         FP4_CUDA(qsa::commit(cm, s));
@@ -2618,7 +3317,10 @@ Result<void> Core::Impl::record_ring(int calls) {
                         static_cast<int>(sizeof(RingControl) / 4), s));
     constexpr int kc = kern::kDraftMaxCommit;
     for (int c = 0; c < calls; ++c) {
-        if (dmodel.nvfp4)
+        if (dspark)
+            FP4_CUDA(kern::dspark_commit(dsmodel, rings, taps_ring + static_cast<size_t>(c) * kc * kTapLd, kTapLd,
+                                         rctl_gpu->drow + c * kc, kc, &rctl_gpu->cnt[c], nullptr, ds_scratch, s));
+        else if (dmodel.nvfp4)
             FP4_CUDA(kern::draft_commit(dmodel, rings, reinterpret_cast<const uint16_t*>(taps_ring) + static_cast<size_t>(c) * kc * kTapLd,
                                         kTapLd, rctl_gpu->drow + c * kc, kc, &rctl_gpu->cnt[c], nullptr, draft_scratch, s));
         else
@@ -2689,7 +3391,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
                 return fail("leaves need a decode window of >= 2 rows without force_keep, at most {}", gdn::kMaxLeaves);
             if (nl + NL > leaf_cap) return fail("a window holds at most {} leaves", leaf_cap);
             for (int32_t t : wi.leaves)
-                if (t < 0 || t >= kVocab || t == wi.tokens[1]) return fail("leaf id {} out of range or equal to row 1", t);
+                if (t < 0 || t >= vocab_ || t == wi.tokens[1]) return fail("leaf id {} out of range or equal to row 1", t);
             if (NL == 2 && wi.leaves[0] == wi.leaves[1]) return fail("two equal leaves");
         }
         SlotState& st = slot[s];
@@ -2700,7 +3402,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
             return fail("slot {}: window rows from {} are within 4 cells of an image ending at {} (a prompt chunk with "
                         "the media plan reads them)", s, st.pos, st.media_end);
         for (int32_t t : wi.tokens)
-            if (t < 0 || t >= kVocab) return fail("token id {} out of range", t);
+            if (t < 0 || t >= vocab_) return fail("token id {} out of range", t);
         if (wi.force_keep > W) return fail("force_keep {} > {} rows", wi.force_keep, W);
         FP4_TRY(map_pages(s, st.pos + W));
         int32_t* hist_row = history_host + static_cast<size_t>(s) * opt.max_context;
@@ -2783,7 +3485,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     while (mode == Mode::decode && nd < static_cast<int>(in.size()) && in[static_cast<size_t>(nd)].draft) ++nd;
     for (size_t i = static_cast<size_t>(nd); i < in.size(); ++i)
         if (mode == Mode::decode && in[i].draft) return fail("the drafted slots must come first in a window");
-    c.ds_n = nd;
+    c.ds_n = dspark ? std::min(nd, 1) : nd;   // DSpark: the block serves the first drafted slot (docs/minicpm/05)
     if (nd && !drafter) return fail("a drafted window needs the drafter (CoreOptions::drafter)");
     if (nd > 1 && !have_multi) return fail("{} drafted slots in one window need CoreOptions::multi_draft", nd);
     if (nd > kDraftSlotsPerCall) return fail("{} drafted slots in one window: at most {}", nd, kDraftSlotsPerCall);
@@ -2812,8 +3514,17 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
         } else {
             o.keep = W;
         }
-        if (mode == Mode::decode && wi.draft) {   // drafted slots come first: entry i has pass slot i
+        if (mode == Mode::decode && wi.draft && dspark) {   // DSpark drafts the first drafted slot only
+            o.drafted = i == 0;
+            if (o.drafted) {
+                o.draft_n = std::clamp(ds_count_host[0], 0, kern::kDsDrafts);
+                std::copy(dout_ids_host, dout_ids_host + kern::kDsDrafts, o.draft);
+                std::copy(dout_q_host, dout_q_host + kern::kDsDrafts, o.draft_q);
+            }
+        } else if (mode == Mode::decode && wi.draft) {   // drafted slots come first: entry i has pass slot i
             o.drafted = true;
+            o.draft_n = kDraftCount;
+            o.has_alt = true;
             std::copy(dout_ids_host + i * kDraftCount, dout_ids_host + (i + 1) * kDraftCount, o.draft);
             std::copy(dout_q_host + i * kDraftCount, dout_q_host + (i + 1) * kDraftCount, o.draft_q);
             std::copy(dout_alt_host + i * kDraftAlt, dout_alt_host + (i + 1) * kDraftAlt, o.alt);
@@ -2912,7 +3623,8 @@ Result<void> Core::Impl::job_start(int s, std::span<const int32_t> tokens, int n
     SlotState& st = slot[s];
     if (st.pos + n > opt.max_context) return fail("slot {} is full ({} + {} tokens)", s, st.pos, n);
     for (int32_t t : tokens)
-        if (t < 0 || t >= kVocab) return fail("token id {} out of range", t);
+        if (t < 0 || t >= vocab_) return fail("token id {} out of range", t);
+    if (minicpm && media && !media->spans.empty()) return fail("images are not served for this model");
     job.spans.clear(), job.rows.clear();
     if ((!media || media->spans.empty()) && (st.pos & ~3) < st.media_end)
         return fail("slot {}: a read from {} is within 4 cells of an image ending at {}: it needs the media plan", s, st.pos,
@@ -2959,7 +3671,7 @@ void Core::Impl::extra_add(int s, std::span<const int32_t> tokens) {
     int32_t& n = extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s];
     for (int32_t t : tokens) {
         if (n >= kern::kDraftExtra) break;
-        if (t < 0 || t >= kVocab || t == kImagePad || t == kVideoPad || hot_host[static_cast<size_t>(t)] ||
+        if (t < 0 || t >= vocab_ || t == kImagePad || t == kVideoPad || hot_host[static_cast<size_t>(t)] ||
             std::find(ids, ids + n, t) != ids + n)
             continue;
         ids[n] = t;
@@ -3232,20 +3944,29 @@ Result<void> Core::Impl::do_reset(int s) {
     st = SlotState{};
     FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, 0, 30 * gdn::kStateBytes,
                              stream.get()));
-    if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
+    if (drafter) {
+        if (dspark) FP4_CUDA(kern::dspark_rings_clear(rings, s, stream.get()));
+        else FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
+    }
     if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
     return {};
 }
 
 Result<void> Core::Impl::do_profile(int s, int reps, Profile* out) {
     FP4_TRY(flush(-1));   // the timed graphs are launched again and again with one control block: nothing pending
-    FP4_TRY(do_reset(s));
-    // a few real tokens first, so every buffer the family graphs read holds the values of a real pass
-    const int32_t warm[4] = {248045, 846, 198, 9419};
-    WindowOut wo[1];
-    for (int32_t t : warm) {
-        const WindowIn wi{s, std::span<const int32_t>(&t, 1)};
-        FP4_TRY(run_window(std::span(&wi, 1), Mode::score, wo, nullptr));
+    if (minicpm) {
+        // MiniCPM (docs/minicpm/04): time the pass at the slot's current position (the caller read a prompt
+        // there first), so a breakdown at a long position shows the dense attention's growth with position.
+        // The launches below are destructive (they recompute one position), so the caller resets after.
+    } else {
+        FP4_TRY(do_reset(s));
+        // a few real tokens first, so every buffer the family graphs read holds the values of a real pass
+        const int32_t warm[4] = {248045, 846, 198, 9419};
+        WindowOut wo[1];
+        for (int32_t t : warm) {
+            const WindowIn wi{s, std::span<const int32_t>(&t, 1)};
+            FP4_TRY(run_window(std::span(&wi, 1), Mode::score, wo, nullptr));
+        }
     }
     const int32_t timed = 1814;   // the timed passes all compute this position again
     const WindowIn wi{s, std::span<const int32_t>(&timed, 1)};
@@ -3274,10 +3995,15 @@ Result<void> Core::Impl::do_profile(int s, int reps, Profile* out) {
     out->pass_ms = *full, out->body_ms = *body;
     out->kernels = static_cast<int>(g_full[0].nodes());
     out->families.clear();
-    const char* names[kFamilies] = {"hyper-connections (81 reads)", "Gated DeltaNet (30 layers)",
-                                    "attention QSA (10 layers + commit)", "MoE (40 layers, 8 experts)",
-                                    "PLE / n-gram (layer 1)", "head (lm_head + top-k + accept)",
-                                    "DFlash 2 taps + ring commit"};
+    const char* names_q[kFamilies] = {"hyper-connections (81 reads)", "Gated DeltaNet (30 layers)",
+                                      "attention QSA (10 layers + commit)", "MoE (40 layers, 8 experts)",
+                                      "PLE / n-gram (layer 1)", "head (lm_head + top-k + accept)",
+                                      "DFlash 2 taps + ring commit"};
+    const char* names_m[kFamilies] = {"norms (MiniCPM residuals)", "Gated DeltaNet (30 layers)",
+                                      "dense attention (10 layers)", "MoE + shared expert (40 layers)",
+                                      "PLE / n-gram (none)", "head (lm_head + top-k + accept)",
+                                      "DFlash 2 taps + ring commit"};
+    const char* const* names = minicpm ? names_m : names_q;
     out->bytes = 0;
     for (int f = 0; f < kFamilies; ++f) {
         if (f == 6 && !drafter) continue;
@@ -3384,6 +4110,7 @@ int Core::pin_launch_thread() {
 
 int Core::slots() const { return impl_->opt.slots; }
 bool Core::has_drafter() const { return impl_->drafter; }
+bool Core::dspark_drafter() const { return impl_->dspark; }
 int Core::prompt_chunk() const { return impl_->chunk_cap; }
 
 bool Core::hess_dump(std::string* error) {
@@ -3620,6 +4347,18 @@ bool Core::read_logits_row(int row, float* dst, std::string* error) const {
     if (auto r = gpu::check(cudaMemcpy(dst, impl_->logits + static_cast<size_t>(row) * kVocab, kVocab * 4,
                                        cudaMemcpyDeviceToHost),
                             "reading logits");
+        !r)
+        return fail_out(r.error(), error);
+    return true;
+}
+
+bool Core::minicpm_residuals(std::vector<float>& out, std::string* error) const {
+    Impl& m = *impl_;
+    if (!m.mc_tap) return fail_out(Error{"the core was opened without debug (MiniCPM residuals need it)"}, error);
+    out.resize(static_cast<size_t>(kLayers) * kH);
+    // The launch's done word already fired (run_window spin-waits on it), so the taps are complete.
+    if (auto r = gpu::check(cudaMemcpy(out.data(), m.mc_tap, out.size() * 4, cudaMemcpyDeviceToHost),
+                                       "reading MiniCPM residuals");
         !r)
         return fail_out(r.error(), error);
     return true;

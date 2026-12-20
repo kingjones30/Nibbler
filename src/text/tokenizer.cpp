@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "src/json/json.h"
 #include "src/text/hash.h"
 #include "src/text/split.h"
 #include "src/text/utf8.h"
@@ -235,11 +236,297 @@ bool read_special_names(const std::vector<char>& file, std::vector<std::pair<lon
 
 }  // namespace
 
+bool file_exists(const std::string& path) {
+    const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()),
+                                       nullptr, 0);
+    if (wn <= 0) return false;
+    std::wstring wpath(static_cast<std::size_t>(wn), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wpath.data(), wn) != wn)
+        return false;
+    const DWORD a = GetFileAttributesW(wpath.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// MiniCPM's tokenizer.json (Qwen2 BPE: "model": {"type": "BPE", "vocab": {token: id}, "merges": [[a, b], ...]},
+// "added_tokens": [{id, content}]). The merge ranks are the token ids minus 256 (verified below), so the rank-based
+// merge of bpe.cpp applies unchanged; the pre-split pattern is the same one split.h implements.
+namespace minicpm {
+
+// ByteLevel mapping, both ways (same table as the reference tokenizer): byte -> unicode char.
+struct ByteMap {
+    int to_char[256];
+    int to_byte[512];
+    ByteMap() {
+        int n = 0;
+        auto add = [&](int b0, int b1) {
+            for (int b = b0; b <= b1; ++b) to_char[n] = b, to_byte[b] = b, ++n;
+        };
+        for (int i = 0; i < 512; ++i) to_byte[i] = -1;
+        add(33, 126);
+        add(161, 172);
+        add(174, 255);
+        int o = 0;
+        for (int b = 0; b < 256; ++b) {
+            bool have = false;
+            for (int i = 0; i < n; ++i)
+                if (to_char[i] == b) {
+                    have = true;
+                    break;
+                }
+            if (!have) to_char[n] = b, to_byte[256 + o] = b, ++n, ++o;
+        }
+    }
+};
+inline const ByteMap kByteMap{};
+
+// UTF-8 text of ByteLevel-mapped chars back to bytes. False on a char outside the mapping.
+bool chars_to_bytes(std::string_view s, std::string& out) {
+    out.clear();
+    for (size_t i = 0; i < s.size();) {
+        unsigned c;
+        const unsigned char a = s[i];
+        if (a < 0x80) c = a, ++i;
+        else if ((a & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            c = ((a & 0x1F) << 6) | (s[i + 1] & 0x3F);
+            i += 2;
+        } else if ((a & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            c = ((a & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            i += 3;
+        } else if ((a & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            c = ((a & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+            i += 4;
+        } else return false;
+        if (c >= 512 || kByteMap.to_byte[c] < 0) return false;
+        out.push_back(static_cast<char>(kByteMap.to_byte[c]));
+    }
+    return true;
+}
+
+}   // namespace minicpm
+
+bool Tokenizer::load_tokenizer_json(const std::string& dir, std::string* error) {
+    std::vector<char> file;
+    if (!read_file(dir + "tokenizer.json", file, error)) return false;
+    std::string text(file.data(), file.size());
+    json::Document doc;
+    json::ParseOptions po;
+    po.max_nodes = 1u << 21;
+    if (!doc.parse(text, po)) {
+        *error = std::string("tokenizer.json: ") + json::message(doc.error().code);
+        return false;
+    }
+    const json::Value& model = doc.root()["model"];
+    if (!model.is_object() || model["type"].as_string() != "BPE" || !model["vocab"].is_object() ||
+        !model["merges"].is_array()) {
+        *error = "tokenizer.json: not a BPE model with vocab and merges";
+        return false;
+    }
+    const json::Value& vocab = model["vocab"];
+    const auto base = static_cast<TokenId>(vocab.size());
+    if (base <= 256) {
+        *error = "tokenizer.json: vocab has no merged tokens";
+        return false;
+    }
+    // base tokens, in id order; the ids must be exactly 0 .. base-1
+    std::vector<std::string> bytes(static_cast<size_t>(base));
+    std::vector<char> seen(static_cast<size_t>(base), 0);
+    for (const json::Member& m : vocab.members()) {
+        if (!m.value.is_int64()) {
+            *error = "tokenizer.json: vocab id is not an integer";
+            return false;
+        }
+        const long long id = m.value.as_int64();
+        if (id < 0 || id >= base || seen[static_cast<size_t>(id)]) {
+            *error = "tokenizer.json: vocab ids are not 0 .. base-1";
+            return false;
+        }
+        if (!minicpm::chars_to_bytes(m.key, bytes[static_cast<size_t>(id)])) {
+            *error = "tokenizer.json: vocab token outside the ByteLevel mapping";
+            return false;
+        }
+        seen[static_cast<size_t>(id)] = 1;
+    }
+    for (char c : seen)
+        if (!c) {
+            *error = "tokenizer.json: vocab ids are not 0 .. base-1";
+            return false;
+        }
+    // blob and offsets, in id order
+    std::vector<char> blob;
+    std::vector<std::uint32_t> offset;
+    offset.reserve(static_cast<size_t>(base) + 1);
+    offset.push_back(0);
+    std::size_t max_len = 0;
+    for (const std::string& b : bytes) {
+        if (b.size() > 255) {
+            *error = "tokenizer.json: token too long";
+            return false;
+        }
+        blob.insert(blob.end(), b.begin(), b.end());
+        offset.push_back(static_cast<std::uint32_t>(blob.size()));
+        max_len = std::max(max_len, b.size());
+    }
+    // bytes -> rank table, as for tiktoken.model
+    std::uint32_t size = 1;
+    while (size < 2u * static_cast<std::uint32_t>(base)) size <<= 1;
+    std::vector<Slot> slots(size, Slot{0, 0});
+    const std::uint32_t mask = size - 1;
+    for (TokenId id = 0; id < base; ++id) {
+        const auto* b = reinterpret_cast<const std::uint8_t*>(blob.data() + offset[id]);
+        const std::size_t n = offset[id + 1] - offset[id];
+        const std::uint64_t h = detail::hash_bytes(b, n);
+        for (std::uint32_t i = static_cast<std::uint32_t>(h >> 32) & mask;; i = (i + 1) & mask) {
+            Slot& s = slots[i];
+            if (s.info == 0) {
+                s = {static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(id) | static_cast<std::uint32_t>(n) << 24};
+                break;
+            }
+        }
+    }
+    // bpe.cpp merges by rank = token id, so the merges must create tokens in increasing id order (then id order is
+    // merge order): prove it, one lookup per merge. MiniCPM's vocabulary also holds tokens that no merge creates
+    // (201 of them); the reference BPE can never produce those, so they are dropped from the merge table below.
+    const auto merges = model["merges"].items();
+    if (merges.size() > static_cast<size_t>(base) - 256) {
+        *error = "tokenizer.json: more merges than merged tokens";
+        return false;
+    }
+    std::vector<char> made(static_cast<size_t>(base), 0);
+    for (TokenId id = 0; id < 256; ++id) made[static_cast<size_t>(id)] = 1;
+    TokenId last = 255;
+    for (size_t i = 0; i < merges.size(); ++i) {
+        const auto parts = merges[i].items();
+        if (parts.size() != 2 || !parts[0].is_string() || !parts[1].is_string()) {
+            *error = "tokenizer.json: merge is not a pair of strings";
+            return false;
+        }
+        std::string a, b;
+        if (!minicpm::chars_to_bytes(parts[0].as_string(), a) || !minicpm::chars_to_bytes(parts[1].as_string(), b)) {
+            *error = "tokenizer.json: merge outside the ByteLevel mapping";
+            return false;
+        }
+        a += b;
+        TokenId r = -1;
+        const std::uint64_t h = detail::hash_bytes(reinterpret_cast<const std::uint8_t*>(a.data()), a.size());
+        for (std::uint32_t k = static_cast<std::uint32_t>(h >> 32) & mask;; k = (k + 1) & mask) {
+            const Slot& s = slots[k];
+            if (s.info == 0) break;
+            if (s.tag == static_cast<std::uint32_t>(h) && (s.info >> 24) == a.size() &&
+                std::memcmp(blob.data() + offset[s.info & 0xFFFFFF], a.data(), a.size()) == 0) {
+                r = static_cast<TokenId>(s.info & 0xFFFFFF);
+                break;
+            }
+        }
+        if (r <= last) {
+            *error = "tokenizer.json: merge order is not the token id order";
+            return false;
+        }
+        last = r;
+        made[static_cast<size_t>(r)] = 1;
+    }
+    if (merges.size() != static_cast<size_t>(base) - 256) {   // rebuild the table without the unreachable tokens
+        std::fill(slots.begin(), slots.end(), Slot{0, 0});
+        for (TokenId id = 0; id < base; ++id) {
+            if (!made[static_cast<size_t>(id)]) continue;
+            const auto* b = reinterpret_cast<const std::uint8_t*>(blob.data() + offset[id]);
+            const std::size_t n = offset[id + 1] - offset[id];
+            const std::uint64_t h = detail::hash_bytes(b, n);
+            for (std::uint32_t i = static_cast<std::uint32_t>(h >> 32) & mask;; i = (i + 1) & mask) {
+                Slot& s = slots[i];
+                if (s.info == 0) {
+                    s = {static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(id) | static_cast<std::uint32_t>(n) << 24};
+                    break;
+                }
+            }
+        }
+    }
+    // special tokens from added_tokens, in id order; the ids must continue base .. vocab_size-1
+    long long vmax = base - 1;
+    for (const json::Value& a : doc.root()["added_tokens"].items()) {
+        if (!a.is_object() || !a["id"].is_int64() || !a["content"].is_string()) {
+            *error = "tokenizer.json: added token without id and content";
+            return false;
+        }
+        vmax = std::max(vmax, a["id"].as_int64());
+    }
+    const auto vocab_size = static_cast<TokenId>(vmax + 1);
+    const size_t n_special = static_cast<size_t>(vocab_size - base);
+    std::vector<std::string> special(n_special);
+    std::vector<char> sseen(n_special, 0);
+    for (const json::Value& a : doc.root()["added_tokens"].items()) {
+        const long long id = a["id"].as_int64();
+        const std::string content(a["content"].as_string());
+        if (id < base || id >= vocab_size || sseen[static_cast<size_t>(id - base)]) {
+            *error = "tokenizer.json: added token ids are not base .. vocab-1";
+            return false;
+        }
+        if (content.size() < 2 || content.size() > 64 || content.front() != '<' ||
+            content.find('>') != content.size() - 1) {
+            *error = "tokenizer.json: added token " + std::to_string(id) + " is not <...> with one '>'";
+            return false;
+        }
+        special[static_cast<size_t>(id - base)] = content;
+        sseen[static_cast<size_t>(id - base)] = 1;
+    }
+    for (char c : sseen)
+        if (!c) {
+            *error = "tokenizer.json: added token ids are not base .. vocab-1";
+            return false;
+        }
+    std::vector<TokenId> special_slots(1024, -1);
+    std::size_t smin = SIZE_MAX, smax = 0;
+    for (size_t k = 0; k < n_special; ++k) {
+        const std::string& name = special[k];
+        smin = std::min(smin, name.size());
+        smax = std::max(smax, name.size());
+        blob.insert(blob.end(), name.begin(), name.end());
+        offset.push_back(static_cast<std::uint32_t>(blob.size()));
+        const std::uint64_t h = detail::hash_bytes(reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
+        for (std::size_t i = h & 1023;; i = (i + 1) & 1023) {
+            if (special_slots[i] < 0) {
+                special_slots[i] = base + static_cast<TokenId>(k);
+                break;
+            }
+            const TokenId o = special_slots[i];
+            if (std::string_view(blob.data() + offset[o], offset[o + 1] - offset[o]) == name) {
+                *error = std::string("two special tokens are named ") + name;
+                return false;
+            }
+        }
+    }
+
+    blob_ = std::move(blob);
+    offset_ = std::move(offset);
+    slots_ = std::move(slots);
+    slot_mask_ = mask;
+    special_slots_ = std::move(special_slots);
+    base_tokens_ = base;
+    vocab_size_ = vocab_size;
+    max_len_ = max_len;
+    special_min_ = smin;
+    special_max_ = smax;
+    minicpm_ = true;
+    for (int b = 0; b < 256; ++b) {
+        const auto byte = static_cast<std::uint8_t>(b);
+        byte_rank_[b] = lookup(&byte, 1);
+        if (byte_rank_[b] < 0) {
+            *error = "tokenizer.json: byte is not a token";
+            vocab_size_ = 0;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Tokenizer::load(std::string_view model_dir, std::string* error) {
     std::string dummy;
     if (error == nullptr) error = &dummy;
     std::string dir(model_dir);
     if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir.push_back('/');
+    // No tiktoken.model: the MiniCPM layout with tokenizer.json (Qwen2 BPE) instead.
+    if (!file_exists(dir + "tiktoken.model")) {
+        if (file_exists(dir + "tokenizer.json")) return load_tokenizer_json(dir, error);
+    }
 
     std::vector<char> file;
     if (!read_file(dir + "tiktoken.model", file, error)) return false;

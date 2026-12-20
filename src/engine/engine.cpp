@@ -224,7 +224,8 @@ private:
         engine::Core::pin_launch_thread();
         engine::CoreOptions o;
         if (!settings_.model_dir.empty()) o.model_dir = settings_.model_dir;
-        if (!settings_.drafter_dir.empty()) o.drafter_dir = settings_.drafter_dir;
+        o.drafter = settings_.drafter;
+        if (settings_.drafter && !settings_.drafter_dir.empty()) o.drafter_dir = settings_.drafter_dir;
         if (!settings_.w4_file.empty()) o.w4_file = settings_.w4_file;
         o.slots = std::clamp(settings_.slots, 1, engine::kMaxWindowSlots);
         o.max_context = std::max(256, settings_.max_context / 256 * 256);
